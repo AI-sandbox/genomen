@@ -4,22 +4,19 @@ import tempfile
 import yaml
 
 import genomen.utils as utils
-from genomen.tools.multi_phenotype.phenotype_config import PHENOTYPES
+from tools.multi_phenotype.phenotype_config import PHENOTYPES
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 
 def setup(task_id: int, dummy: bool = False):
-    with open("genomen/tools/multi_phenotype/train/configs/config.yml", "r") as f:
+    with open("tools/multi_phenotype/train/configs/config.yml", "r") as f:
         configs = list(yaml.load_all(f, Loader=yaml.SafeLoader))
 
     benchmark_config = configs[3]["BenchmarkConfig"]
-
-    # Get phenotype from config based on task_id
     phenotype_name = benchmark_config["phenotypes"][task_id - 1]
-
-    config_path = f"genomen/tools/multi_phenotype/train/configs/{phenotype_name}_config.yml"
+    config_path = f"tools/multi_phenotype/train/configs/{phenotype_name}_config.yml"
 
     if dummy:
         phenotype_name = "standing_height"
@@ -52,7 +49,7 @@ def setup(task_id: int, dummy: bool = False):
     configs[2]["TrainConfig"].update({"scorer": "rocauc" if phenotype["classification"] else "r2"})
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".yml", delete=False) as temp_config:
-        yaml.safe_dump_all(configs, temp_config)
+        yaml.safe_dump_all(configs[:3], temp_config)
         temp_config_path = temp_config.name
 
     utils.set_config_path(temp_config_path)

@@ -1,3 +1,4 @@
+import copy
 import logging
 import pickle
 from pathlib import Path
@@ -11,6 +12,7 @@ import wandb
 
 from .. import global_run_manager, utils
 from ..data import DataSet
+from ..data.data_set.data_set import copy_train_stats
 from . import utils as model_utils
 from .configs import GenomenModelConfig, TrainConfig
 from .covar import CovarEstimator
@@ -18,20 +20,21 @@ from .geno import GenoEstimator
 
 
 class GenomenModel:
-    """"""
+    """Top-level GenomEn model coordinating covariate modeling, genomic ensembling, and vID."""
 
     def __init__(self, cfg: GenomenModelConfig | None = None) -> None:
         self.cfg = cfg
         self._logger = logging.getLogger(__name__)
         self.covar_model: CovarEstimator | None = None
         self.geno_model: GenoEstimator | None = None
+        self.geno_model_refit: GenoEstimator | None = None
+        self.per_type_geno_preds: dict[str, npt.NDArray] | None = None
 
     def _setup_run(self, train_data: DataSet, mode: Literal["geno", "covar+geno"]):
         geno_model_str = f"GENO{self.cfg.geno_config.model_config.model_name}_"
         covar_model_str = (
             f"COVAR{self.cfg.covar_config.model_config.model_name}_" if mode == "covar+geno" else ""
         )
-
         run_dir = (
             f"GenomEn_MODE{mode}_"
             + covar_model_str
@@ -48,30 +51,12 @@ class GenomenModel:
             global_run_manager.init_path(run_dir)
 
         if self.train_cfg.save_model:
-            model_dir = global_run_manager.get_path("model")
-            self.cfg.model_dir = model_dir
+            self.cfg.model_dir = global_run_manager.get_path("model")
 
         if self.train_cfg.log_with_wandb:
-            geno_model_str = f"GENO{self.cfg.geno_config.model_config.model_name}_"
-            covar_model_str = (
-                f"COVAR{self.cfg.covar_config.model_config.model_name}_"
-                if mode == "covar+geno"
-                else ""
-            )
-
-            run_name = (
-                f"GenomEn_MODE{mode}_"
-                + covar_model_str
-                + geno_model_str
-                + f"{'/'.join(train_data.cfg.populations)}_"
-                + f"PHENO{train_data.cfg.phenotype_id}_"
-                + f"STRAT{train_data.cfg.variant_sampling.strat}_"
-                + f"SAMP{train_data.cfg.sample_sampling.max_samples or len(train_data)}_"
-                + f"FEAT{train_data.cfg.variant_sampling.max_features}"
-            )
             wandb.init(
-                project="MetaPRS",
-                name=run_name,
+                project="GenomEn",
+                name=run_dir,
                 config={
                     "train_cfg": self.train_cfg.__dict__,
                     "data_cfg": train_data.cfg.__dict__,
@@ -82,8 +67,9 @@ class GenomenModel:
     def fit(
         self,
         train_data: DataSet,
-        val_data: DataSet,
+        val_data: DataSet | None,
         train_cfg: TrainConfig | None = None,
+        test_data: DataSet | None = None,
     ):
         self.train_cfg = train_cfg or utils.init_class(
             cls=TrainConfig, classification=train_data.cfg.classification
@@ -98,40 +84,30 @@ class GenomenModel:
             ram_mb=self.train_cfg.ram_mb,
         )
 
-        self._logger.info(
-            f"Interaction value computation is set: {self.cfg.geno_config.compute_interactions}"
-        )
+        val_covar_preds = None
         if self.cfg.include_covars:
-            self._logger.info("Fitting covar model...")
+            self._logger.info("Fitting covariate model...")
             self._setup_run(train_data, "covar+geno")
             self.covar_model = CovarEstimator(
                 self.cfg.covar_config.model_config, self.cfg.eps, self.train_cfg.n_jobs
             )
-            # Propagate covar_pred (as logit offset) when any estimator uses use_offset.
-            # residualize and use_offset are now independent flags in CovarEstimator.
             use_offset = self.cfg.geno_config.model_config.use_offset
-            # When use_offset is active, skip standardization so both linear (residuals)
-            # and LGBM (offset) operate in the same raw value / logit space.
             standardize = not use_offset
-            # get residuals / covar_pred for train data
-            self._logger.info("Fitting covar model on train data...")
+
             train_data, _ = self.covar_model.cross_val_predict(
                 train_data,
                 refit=True,
                 residualize=self.cfg.geno_config.use_resids,
                 use_offset=use_offset,
                 standardize=standardize,
-            )  # predict on oof + refit
-            # get residuals / covar_pred for val data
+            )
             if val_data:
-                self._logger.info("Applying covar model to val data...")
                 val_data, val_covar_preds = self.covar_model.predict(
                     val_data,
                     residualize=self.cfg.geno_config.use_resids,
                     use_offset=use_offset,
                     standardize=standardize,
                 )
-            if val_data:
                 val_covar_score = utils.score(
                     val_data.get_labels(),
                     val_covar_preds,
@@ -141,145 +117,135 @@ class GenomenModel:
                 self._logger.info(f"Validation covar-only score: {val_covar_score:.4f}")
                 if self.train_cfg.log_with_wandb:
                     wandb.log({"covar_val_score": val_covar_score})
+            if test_data and use_offset:
+                test_data, _ = self.covar_model.predict(test_data, use_offset=True)
         else:
             self._setup_run(train_data, "geno")
 
-        self._logger.info("Setting up train data (MAF, scoring, sampling)...")
-
-        # Snapshot MAF before setup() so we can verify it is unchanged afterwards.
-        # Compare these logs against [MAF-CHECK SIM] emitted by simulate_data.py.
-        _splits_to_check = [("train", train_data), ("val", val_data)]
-        _pre_setup_maf: dict[str, "pd.Series"] = {}
-        for _split_name, _ds in _splits_to_check:
-            if _ds is not None and "MAF" in _ds.genotype.annotation_df.columns:
-                _pre_setup_maf[_split_name] = _ds.genotype.annotation_df["MAF"].copy()
-                _maf = _pre_setup_maf[_split_name].values
-                _vidxs = _ds.genotype.annotation_df.index.values
-                self._logger.info(
-                    "[MAF-CHECK MODEL pre-setup %s] n_variants=%d, MAF mean=%.5f std=%.5f "
-                    "min=%.5f max=%.5f | first5 global_idx=%s MAF=%s",
-                    _split_name,
-                    len(_maf),
-                    _maf.mean(),
-                    _maf.std(),
-                    _maf.min(),
-                    _maf.max(),
-                    _vidxs[:5].tolist(),
-                    _maf[:5].round(5).tolist(),
-                )
-
+        self._logger.info("Setting up train data (MAF, missingness, LD table, sampling)...")
         train_data.setup()
         self._train_annotation_df = train_data.genotype.annotation_df
-        if val_data is not None:
-            val_data.genotype.annotation_df["MAF"] = self._train_annotation_df["MAF"]
-            if "A0_FREQ" in self._train_annotation_df.columns:
-                val_data.genotype.annotation_df["A0_FREQ"] = self._train_annotation_df["A0_FREQ"]
+        self._ld_r2_dir = getattr(train_data, "ld_r2_dir", None)
+        for ds in (val_data, test_data):
+            if ds is not None:
+                copy_train_stats(train_data, ds)
 
-        # Exact per-variant MAF comparison: pre-setup vs post-setup for each split.
-        for _split_name, _ds in _splits_to_check:
-            if _ds is None or _split_name not in _pre_setup_maf:
-                continue
-            _maf_before = _pre_setup_maf[_split_name]
-            _maf_after = _ds.genotype.annotation_df["MAF"]
-            _shared = _maf_before.index.intersection(_maf_after.index)
-            _diff = (_maf_before[_shared] - _maf_after[_shared]).abs()
-            _n_mismatch = int((_diff > 1e-6).sum())
-            self._logger.info(
-                "[MAF-CHECK MODEL post-setup %s] pre_n=%d post_n=%d shared=%d "
-                "max_diff=%.2e n_mismatches(>1e-6)=%d",
-                _split_name,
-                len(_maf_before),
-                len(_maf_after),
-                len(_shared),
-                float(_diff.max()) if len(_diff) else 0.0,
-                _n_mismatch,
-            )
-            if _n_mismatch > 0:
-                _bad = _diff[_diff > 1e-6]
-                self._logger.warning(
-                    "[MAF-CHECK MODEL %s] %d variant(s) changed MAF after setup(). "
-                    "First mismatches:\n%s",
-                    _split_name,
-                    _n_mismatch,
-                    _bad.head(10).to_string(),
-                )
-
-        self._logger.info("Fitting geno model...")
-        # Propagate compute_shap from the data config down to the geno model.
+        self._logger.info("Fitting genotype model...")
         self.train_cfg.compute_shap = self.train_cfg.compute_shap or train_data.cfg.compute_shap
         self.geno_model = GenoEstimator(self.cfg.geno_config)
-        self.geno_model.fit(train_data, val_data, train_cfg=self.train_cfg)
+        self.geno_model.fit(train_data, val_data, train_cfg=self.train_cfg, test_data=test_data)
+
+        self.geno_model_refit = None
+        if self._wants_final_refit():
+            self._fit_final_refit(train_data, val_data, test_data)
+
         if val_data is not None:
-            self._logger.info("Predicting geno-only on val set...")
-            val_geno_preds, val_geno_resid_preds, val_per_type_geno_preds = self.geno_model.predict(
+            val_geno_preds, val_geno_resid_preds, val_per_type = self._inference_geno().predict(
                 val_data, return_resids=self.cfg.geno_config.use_resids
             )
-
             val_geno_score = utils.score(
                 val_data.get_labels(),
                 val_geno_preds,
                 self.train_cfg.scorer,
                 val_data.cfg.classification,
             )
+            self._logger.info(f"Geno-only score on val: {val_geno_score:.4f}")
             if self.train_cfg.log_with_wandb:
-                self._logger.info(f"Geno-only score on val: {val_geno_score:.4f}")
                 wandb.log({"geno_val_score": val_geno_score})
-            if val_per_type_geno_preds is not None:
-                for type_name, type_preds in val_per_type_geno_preds.items():
+            if val_per_type is not None:
+                for type_name, type_preds in val_per_type.items():
                     type_score = utils.score(
                         val_data.get_labels(),
                         type_preds,
                         self.train_cfg.scorer,
                         val_data.cfg.classification,
                     )
-                    self._logger.info(f"Geno-only val score [{type_name}]: {type_score:.4f}")
                     if self.train_cfg.log_with_wandb:
                         wandb.log({f"geno_val_score_{type_name}": type_score})
 
-        # fuse covar and geno (preferably on val)
-        if self.cfg.include_covars and val_data is not None:
-            fused_val_preds = self._fuse_predict(
-                val_covar_preds,
-                val_geno_preds,
-                val_geno_resid_preds,
-                res_transformer=val_data.phenotype.residual_transformer,
-            )
-            fused_val_score = utils.score(
-                val_data.get_labels(),
-                fused_val_preds,
+            if self.cfg.include_covars and val_covar_preds is not None:
+                fused_val_preds = self._fuse_predict(
+                    val_covar_preds,
+                    val_geno_preds,
+                    val_geno_resid_preds,
+                    res_transformer=val_data.phenotype.residual_transformer,
+                )
+                fused_val_score = utils.score(
+                    val_data.get_labels(),
+                    fused_val_preds,
+                    self.train_cfg.scorer,
+                    val_data.cfg.classification,
+                )
+                if self.train_cfg.log_with_wandb:
+                    wandb.log({"covar_geno_val_score": fused_val_score})
+
+        if test_data is not None:
+            test_geno_preds, _, test_per_type = self._inference_geno().predict(test_data)
+            test_geno_score = utils.score(
+                test_data.get_labels(),
+                test_geno_preds,
                 self.train_cfg.scorer,
-                val_data.cfg.classification,
+                test_data.cfg.classification,
             )
             if self.train_cfg.log_with_wandb:
-                wandb.log({"covar_geno_val_score": fused_val_score})
+                wandb.log({"geno_test_score": test_geno_score})
+            if test_per_type is not None:
+                for type_name, type_preds in test_per_type.items():
+                    type_score = utils.score(
+                        test_data.get_labels(),
+                        type_preds,
+                        self.train_cfg.scorer,
+                        test_data.cfg.classification,
+                    )
+                    if self.train_cfg.log_with_wandb:
+                        wandb.log({f"geno_test_score_{type_name}": type_score})
 
-        # safe geno annotation file if needed
         if self.train_cfg.save_annotation:
             annotation_dir = global_run_manager.get_path("annotation")
             self.geno_model.save_annotation_file(annotation_dir)
 
-        # save model if needed
         if self.train_cfg.save_model:
             model_path = Path(self.cfg.model_dir, "genomen_model.pkl")
             joblib.dump(self, model_path)
             self._logger.info(f"Saved strong estimator to: {model_path}")
+
+    def _wants_final_refit(self) -> bool:
+        gc = self.cfg.geno_config
+        cross_split = int(getattr(gc, "sample_folds", 0) or 0) > 1
+        if getattr(gc, "final_refit", False) and not cross_split:
+            self._logger.warning("final_refit ignored: sample_folds <= 1")
+        return bool(getattr(gc, "final_refit", False)) and cross_split
+
+    def _fit_final_refit(
+        self, train_data: DataSet, val_data: DataSet | None, test_data: DataSet | None
+    ) -> None:
+        refit_cfg = copy.deepcopy(self.cfg.geno_config)
+        refit_cfg.sample_folds = 0
+        refit_cfg.final_refit = False
+        refit_cfg.compute_interactions = False
+        refit_cfg.keep_member_interactions = False
+        self._logger.info("Fitting full-sample final refit ensemble for prediction...")
+        self.geno_model_refit = GenoEstimator(refit_cfg)
+        self.geno_model_refit.fit(
+            train_data, val_data, train_cfg=self.train_cfg, test_data=test_data
+        )
+
+    def _inference_geno(self) -> GenoEstimator:
+        return self.geno_model_refit if self.geno_model_refit is not None else self.geno_model
 
     def _fuse_predict(
         self,
         covar_preds: npt.NDArray,
         geno_preds: npt.NDArray | None = None,
         geno_resid_preds: npt.NDArray | None = None,
-        res_transformer: DataSet | None = None,
+        res_transformer=None,
     ) -> npt.NDArray:
         if self.cfg.covar_config.covar_strat == "predictive":
             correction = geno_preds
+        elif res_transformer is not None:
+            correction = model_utils.safe_inv_transform(res_transformer, geno_resid_preds)
         else:
-            if res_transformer is not None:
-                # Standardized residuals — apply inverse transform back to value space
-                correction = model_utils.safe_inv_transform(res_transformer, geno_resid_preds)
-            else:
-                # Raw residuals (use_offset=True case) — already in value space, no inverse transform needed
-                correction = geno_resid_preds
+            correction = geno_resid_preds
 
         fused = covar_preds + correction
         if self.cfg.classification:
@@ -290,63 +256,99 @@ class GenomenModel:
         self, data: DataSet, *, compute_shap: bool = False
     ) -> (
         Tuple[npt.NDArray, npt.NDArray | None, npt.NDArray | None]
-        | Tuple[npt.NDArray, npt.NDArray | None, npt.NDArray | None, "pd.DataFrame | None"]
+        | Tuple[npt.NDArray, npt.NDArray | None, npt.NDArray | None, dict[str, pd.DataFrame]]
     ):
         if "MAF" not in data.genotype.annotation_df.columns and hasattr(
             self, "_train_annotation_df"
         ):
-            data.genotype.annotation_df["MAF"] = self._train_annotation_df["MAF"]
-        if (
-            "A0_FREQ" not in data.genotype.annotation_df.columns
-            and hasattr(self, "_train_annotation_df")
-            and "A0_FREQ" in self._train_annotation_df.columns
-        ):
-            data.genotype.annotation_df["A0_FREQ"] = self._train_annotation_df["A0_FREQ"]
+            copy_train_stats(self._train_annotation_df, data)
+
         if self.cfg.include_covars:
-            # fit covars
-            _use_offset = self.cfg.geno_config.model_config.use_offset
+            use_offset = self.cfg.geno_config.model_config.use_offset
             data, covar_preds = self.covar_model.predict(
                 data,
                 residualize=self.cfg.geno_config.use_resids,
-                use_offset=_use_offset,
-                standardize=not _use_offset,
+                use_offset=use_offset,
+                standardize=not use_offset,
             )
-            # fit geno
-            geno_preds, geno_resid_preds, per_type_geno_preds = self.geno_model.predict(
+            geno_preds, geno_resid_preds, per_type_geno_preds = self._inference_geno().predict(
                 data, return_resids=self.cfg.geno_config.use_resids
             )
             self.per_type_geno_preds = per_type_geno_preds
-            # fuse covar and geno
             fused_preds = self._fuse_predict(
                 covar_preds,
                 geno_preds,
                 geno_resid_preds,
                 res_transformer=data.phenotype.residual_transformer,
             )
-
             if compute_shap:
                 shap_df = self.geno_model.compute_local_shap(data)
                 return geno_preds, covar_preds, fused_preds, shap_df
             return geno_preds, covar_preds, fused_preds
-        else:
-            # fit geno
-            geno_preds, _, per_type_geno_preds = self.geno_model.predict(data)
-            self.per_type_geno_preds = per_type_geno_preds
 
-            if compute_shap:
-                shap_df = self.geno_model.compute_local_shap(data)
-                return geno_preds, None, None, shap_df
-            return geno_preds, None, None
+        geno_preds, _, per_type_geno_preds = self._inference_geno().predict(data)
+        self.per_type_geno_preds = per_type_geno_preds
+        if compute_shap:
+            shap_df = self.geno_model.compute_local_shap(data)
+            return geno_preds, None, None, shap_df
+        return geno_preds, None, None
 
-    def compute_local_shap(self, data: DataSet) -> npt.NDArray:
+    def compute_local_shap(self, data: DataSet) -> dict[str, pd.DataFrame]:
         return self.geno_model.compute_local_shap(data)
+
+    def select_interactions(
+        self,
+        ld_table=None,
+        out_dir: str | Path | None = None,
+        sumstats: str | None = None,
+        fdr: float = 0.1,
+        ld_r2_tag: float = 0.5,
+        cis_r2: float = 0.01,
+        clump_r2: float = 0.1,
+        bh_scope: Literal["track", "all"] = "track",
+    ) -> dict:
+        """Run the Strube + LD-pooled vID interaction discovery pipeline on the fitted ensemble."""
+        from .geno.vid import select_interactions_from_tables
+
+        gm = self.geno_model
+        if gm is None or gm.member_interactions is None or gm.member_variants is None:
+            raise ValueError(
+                "select_interactions requires a fitted GenoEstimator with "
+                "compute_interactions=True and keep_member_interactions=True."
+            )
+        if ld_table is None:
+            ld_dir = getattr(self, "_ld_r2_dir", None)
+            if ld_dir is None:
+                raise ValueError(
+                    "Provide ld_table (LDTable or path) or fit with DataSetConfig.ld_r2_window_kb set."
+                )
+            ld_table = ld_dir
+        n_folds = max(int(getattr(self.cfg.geno_config, "sample_folds", 0) or 0), 1)
+        n_names = (
+            len(self.cfg.geno_config.model_config.ensemble_estimator_names)
+            if self.cfg.geno_config.is_ensemble
+            else 1
+        )
+        return select_interactions_from_tables(
+            member_interactions=gm.member_interactions,
+            member_variants=gm.member_variants,
+            annotation_df=gm.annotation_df,
+            ld_table=ld_table,
+            n_folds=n_folds,
+            n_names=n_names,
+            sumstats=sumstats,
+            fdr=fdr,
+            ld_r2_tag=ld_r2_tag,
+            cis_r2=cis_r2,
+            clump_r2=clump_r2,
+            bh_scope=bh_scope,
+            out_dir=out_dir,
+        )
 
     def save(self, path: str) -> None:
         with open(path, "wb") as f:
             pickle.dump(self, f)
-        self._logger.info(f"Saved model to: {path}")
 
     @classmethod
     def load(cls, path: str) -> "GenomenModel":
-        with open(path, "rb") as f:
-            return pickle.load(f)
+        return joblib.load(path)

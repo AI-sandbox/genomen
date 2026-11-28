@@ -1,4 +1,5 @@
 import logging
+import os
 import pickle
 from typing import Tuple
 
@@ -17,10 +18,17 @@ class GenoSet:
         n_total_samples: int,
     ):
         self._bed_path = bed_path.decode() if isinstance(bed_path, bytes) else bed_path
+        bed_threads = os.environ.get("GENOMEN_BED_THREADS")
+        avail = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else (os.cpu_count() or 1)
+        )
         self._bed = br.open_bed(
             self._bed_path,
             iid_count=n_total_samples,
             skip_format_check=True,
+            num_threads=int(bed_threads) if bed_threads else min(16, avail),
         )
         self.n_total_samples = n_total_samples
         self.annotation_df = annotation_df

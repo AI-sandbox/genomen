@@ -16,9 +16,9 @@
 
 ## Overview
 
-Genomic Ensembling (GenomEn) is an ensemble framework for genotype-to-phenotype prediction that uses both linear and non-linear estimators to potentially capture gene-gene interactions often overlooked by traditional polygenic risk score (PRS) methods. For more informations on the methods, please refer to our [paper](https://github.com/AI-sandbox). 
+Genomic Ensembling (GenomEn) is an ensemble framework for genotype-to-phenotype prediction that combines linear and non-linear estimators to capture gene-gene interactions often overlooked by traditional polygenic risk score (PRS) methods. For more details on the methods, please refer to our [paper](https://github.com/AI-sandbox).
 
-The package enables researchers to improve predictive performance beyond conventional linear PRS approaches by modeling higher-order genetic interactions. GenomEn also natively supports variants on the X sex chromosome, which are often neglected due to integration challenges with autosomes, further improving predictive performance and simplifying the study of X-linked traits. Finally, GenomEn allows for local and global variant-level interpretability via [SHAP](https://arxiv.org/abs/1705.07874) values, allowing to gain new insights into complex traits.
+The package enables researchers to improve predictive performance beyond conventional linear PRS approaches by modeling higher-order genetic interactions. GenomEn natively supports variants on the X sex chromosome (including dosage-compensation / per-sex scaling and pseudoautosomal region handling), computes fast local windowed LD ($r^2$) and LDSC-style LD scores directly from genotype data, and provides local, global, per-individual additive/non-additive, and pairwise interaction interpretability via [SHAP](https://arxiv.org/abs/1705.07874) and the Strube + LD-pooled variant interaction discovery (`vID`) pipeline.
 
 ## Installation
 
@@ -31,16 +31,14 @@ pip install genomen
 Install with optional dependency groups:
 
 ```bash
-# Development dependencies (black, pytest, etc.)
+# Development dependencies (black, isort, pytest, etc.)
 pip install genomen[dev]
 
 # GPU support (CUDA 12)
 pip install genomen[gpu]
 ```
 
-GenomEn also requires [PLINK](https://www.cog-genomics.org/plink/) for some genotype computations. A Linux x86-64 binary is bundled at [assets/plink](assets/plink) and used automatically; if it doesn't work on your platform, install PLINK yourself and replace that file with your own executable.
-
-A clean `pip install genomen` takes about 90 seconds on average (measured across 10 installs in a fresh virtual environment). It's mostly download-bound (lightgbm, xgboost, catboost, shap, pandas, etc.), so it'll be quicker on a faster network connection, and installing via [uv](https://docs.astral.sh/uv/) (`uv pip install genomen`) cut this to ~16 seconds in our testing.
+GenomEn also uses [PLINK](https://www.cog-genomics.org/plink/) for optional LD-block utilities. A Linux x86-64 binary is bundled at [assets/plink](assets/plink) and used automatically; if it doesn't work on your platform, install PLINK yourself and replace that file with your own executable.
 
 ## Quick Start
 
@@ -89,9 +87,23 @@ python docs/scripts/train.py --cfg_path=docs/configs/demo.yml
 
 To use your own data, follow the [getting started guide](docs/notebooks/getting_started.md) and point `.env` / `config.yml` at your own PLINK files instead.
 
+### Variant Interaction Discovery (`vID`) and SHAP Decomposition
+
+To discover high-confidence variant interactions using within-estimator LD clumping, cross-split replication, `chi2_poly` marginal hub adjustment, and Strube + LD-pooled cross-estimator testing, set `ld_r2_window_kb` on `DataSetConfig` and `compute_interactions: true`, `keep_member_interactions: true` (plus optional `sample_folds` and `clump_r2`) on `GenoConfig`, then call:
+
+```python
+selection = model.select_interactions(out_dir="artifacts/selection")
+```
+
+To decompose held-out predictions into exact per-individual additive (`base + main effects`) and non-additive (`off-diagonal interaction`) components:
+
+```python
+decomp = model.geno_model.compute_decomposition(test_set, test_set.phenotype.sample_idxs)
+```
+
 ### Simulating a trait
 
-To test GenomEn against a phenotype with known genetic/covariate architecture (instead of a real or demo trait), use [docs/scripts/simulate.py](docs/scripts/simulate.py). It simulates a binary or continuous phenotype from your genotype data with configurable heritability, trains a model, and reports test-set performance:
+To test GenomEn against a phenotype with known genetic/covariate architecture (instead of a real or demo trait), use [docs/scripts/simulate.py](docs/scripts/simulate.py). It simulates a binary or continuous phenotype from your genotype data with configurable heritability and genetic architecture, trains a model, and reports test-set performance:
 
 ```bash
 python docs/scripts/simulate.py --cfg_path=docs/configs/demo_sim.yml --task=cls  # or --task=reg for a continuous trait

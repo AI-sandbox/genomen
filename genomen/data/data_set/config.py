@@ -1,6 +1,6 @@
 import logging
 from dataclasses import field
-from typing import Dict, List, Literal
+from typing import Dict, List, Literal, Optional
 
 from pydantic.dataclasses import dataclass
 
@@ -100,6 +100,29 @@ class DataSetConfig(BaseConfig):
     include_x_chromosome: bool = field(
         default=False, metadata={"help": "Whether to include X chromosome variants"}
     )
+    include_par: bool = field(
+        default=False,
+        metadata={
+            "help": "Include pseudo-autosomal regions (BIM chromosome 'XY', diploid in both sexes)."
+        },
+    )
+    include_y_chromosome: bool = field(
+        default=False,
+        metadata={
+            "help": "Include chromosome Y variants (men 0/2, women missing). Requires sex='m'."
+        },
+    )
+    genome_build: Literal["hg19", "hg38"] = field(
+        default="hg19",
+        metadata={"help": "Reference genome build used for PAR coordinate boundaries on ChrX."},
+    )
+    x_standardize: Literal["pooled", "per_sex"] = field(
+        default="pooled",
+        metadata={
+            "help": "Standardization of hemizygous variants (non-PAR X, Y): 'pooled' uses empirical "
+            "train mean/SD across all training individuals; 'per_sex' standardizes within each sex."
+        },
+    )
     maf_threshold: float = field(
         default=0.0,
         metadata={
@@ -113,9 +136,27 @@ class DataSetConfig(BaseConfig):
             "rate on the train samples are dropped. If 1.0, variants are not filtered wrt to missingness."
         },
     )
+    ld_r2_window_kb: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": "If set (e.g. 1000), DataSet.setup() builds and caches a sparse local LD table "
+            "(r^2 >= ld_r2_min within ld_r2_window_kb) and per-variant LD scores on up to ld_r2_n "
+            "training individuals. None skips LD table construction."
+        },
+    )
+    ld_r2_n: int = field(
+        default=10_000,
+        metadata={
+            "help": "Maximum number of training individuals used to compute the local LD table."
+        },
+    )
+    ld_r2_min: float = field(
+        default=0.01,
+        metadata={"help": "Minimum squared correlation r^2 stored in the sparse local LD table."},
+    )
     sex: Literal["m", "w"] | None = field(
         default=None,
-        metadata={"help": "Wether to filter for a specific sex. If None, no filter is set."},
+        metadata={"help": "Whether to filter for a specific sex. If None, no filter is set."},
     )
     covar_config: CovarConfig = field(
         default_factory=CovarConfig, metadata={"help": "Covar configuration"}
@@ -146,7 +187,6 @@ class DataSetConfig(BaseConfig):
     )
 
     def __post_init__(self):
-        # Load paths based on file format if not already provided
         if not self.paths:
             self.paths = utils.get_data_paths(self.file_format)
 

@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 def main(
-    cfg_path: str = "docs/configs/sim_binary.yml",
+    cfg_path: str = "docs/configs/demo_sim.yml",
     task: Literal["cls", "reg"] = "cls",
     prevalence: float = 0.1,
     n_samples: int = 10_000,
@@ -32,6 +32,9 @@ def main(
     overlap_add_epi: float = 1.0,
     interaction_order: int = 2,
     max_interactions_per_snp: int = 2,
+    add_prior: Literal["uniform", "ldak", "bayesr"] = "uniform",
+    pair_placement: Literal["random", "trans", "cis"] = "random",
+    epi_coding: Literal["product", "dominance", "x_dom"] = "product",
     seed: int = 0,
     epi_both_add: bool = True,
     require_diff_block: bool = False,
@@ -39,12 +42,12 @@ def main(
     sim_seed: int | None = None,
     out_path: str = "artifacts/simulations",
     compute_shap: bool = False,
+    select_interactions: bool = False,
 ):
     utils.set_config_path(cfg_path)
 
     out_path = Path(out_path)
     out_path.mkdir(parents=True, exist_ok=True)
-
     sim_seed = sim_seed if sim_seed is not None else seed
 
     logger.info("Initiate data set...")
@@ -67,12 +70,18 @@ def main(
         require_diff_block=require_diff_block,
         require_non_add_block=require_non_add_block,
         max_interactions_per_snp=max_interactions_per_snp,
+        add_prior=add_prior,
+        pair_placement=pair_placement,
+        epi_coding=epi_coding,
         seed=sim_seed,
     )
 
     logger.info("Training model on simulated data...")
     train_cfg = utils.init_class(
-        cls=TrainConfig, classification=train_set.cfg.classification, seed=seed
+        cls=TrainConfig,
+        classification=train_set.cfg.classification,
+        seed=seed,
+        compute_shap=compute_shap or select_interactions,
     )
     model = GenomenModel()
     model.fit(train_set, val_set, train_cfg=train_cfg)
@@ -121,7 +130,6 @@ def main(
         scores["covar_test_score"] = covar_score
         scores["covar_geno_test_score"] = combined_score
 
-    # Save test labels and predictions to out_path
     test_labels = test_set.get_labels()
     results = {
         "test_labels": test_labels,
@@ -138,9 +146,15 @@ def main(
     logger.info(f"Saved test labels and predictions to: {pred_path}")
 
     if compute_shap and shap_df is not None:
+        shap_table = shap_df["all"] if isinstance(shap_df, dict) else shap_df
         shap_path = out_path / "test_shap.parquet"
-        shap_df.to_parquet(shap_path)
+        shap_table.to_parquet(shap_path)
         logger.info(f"Saved SHAP matrix to: {shap_path}")
+
+    if select_interactions:
+        model.geno_model.save_annotation_file(out_path / "annotation")
+        sel = model.select_interactions(out_dir=out_path / "selection")
+        scores["selection_summary"] = sel["summary"]
 
     meta_path = out_path / "sim_meta.pkl"
     with meta_path.open("wb") as f:

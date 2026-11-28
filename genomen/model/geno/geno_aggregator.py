@@ -33,13 +33,16 @@ class GenoAggregator:
         if (self.cfg.filter_strat != "none") and (self.agg_scores is None):
             raise ValueError("Have to provide metrics on validation set to use filter!")
 
-        # For ensemble models, filter at the group (pair) level so that all members
+        # For ensemble models, filter at the group (pair / fold-group) level so that all members
         # of a logical estimator are kept or discarded together.
         if group_size > 1:
             n_total = len(self.agg_scores)
             n_groups = n_total // group_size
-            group_scores = (
-                self.agg_scores[: n_groups * group_size].reshape(n_groups, group_size).mean(axis=1)
+            if n_groups == 0:
+                self.filter_mask = np.ones(n_total, dtype=bool)
+                return
+            group_scores = np.nanmean(
+                self.agg_scores[: n_groups * group_size].reshape(n_groups, group_size), axis=1
             )
         else:
             group_scores = self.agg_scores
@@ -51,10 +54,10 @@ class GenoAggregator:
                 threshold = self.cfg.pos_thresh
                 group_mask = group_scores >= threshold
             case "geq-average":
-                threshold = np.mean(group_scores)
+                threshold = np.nanmean(group_scores)
                 group_mask = group_scores >= threshold
             case "top-p-percentile":
-                threshold = np.percentile(group_scores, self.cfg.p * 100)
+                threshold = np.nanpercentile(group_scores, self.cfg.p * 100)
                 group_mask = group_scores >= threshold
 
         if not np.any(group_mask):
@@ -62,6 +65,11 @@ class GenoAggregator:
             group_mask = np.full(len(group_scores), True, dtype=bool)
 
         self.filter_mask = np.repeat(group_mask, group_size) if group_size > 1 else group_mask
+        if len(self.filter_mask) < len(self.agg_scores):
+            self.filter_mask = np.r_[
+                self.filter_mask,
+                np.ones(len(self.agg_scores) - len(self.filter_mask), dtype=bool),
+            ]
 
     def _update_loss_weights(self):
         """Update the weights based on current validation results."""

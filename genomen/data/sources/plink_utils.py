@@ -98,6 +98,8 @@ def load_master_data(
 def load_bim_data(
     path: str,
     include_x_chromosome: bool = False,
+    include_par: bool = False,
+    include_y_chromosome: bool = False,
 ) -> pd.DataFrame:
     """
     Load .bim file data into a DataFrame. The bim file describes the genetic markers
@@ -117,7 +119,11 @@ def load_bim_data(
 
     valid_chromosomes = [str(i) for i in range(1, 23)]
     if include_x_chromosome:
-        valid_chromosomes += ["X"]
+        valid_chromosomes += ["X", "23"]
+    if include_par:
+        valid_chromosomes += ["XY", "25"]
+    if include_y_chromosome:
+        valid_chromosomes += ["Y", "24"]
 
     bim_df = bim_df[bim_df["chrom"].isin(valid_chromosomes)]
 

@@ -205,3 +205,5 @@ output/
 
 # Other
 wandb/
+catboost_info/
+.genomen_cache/

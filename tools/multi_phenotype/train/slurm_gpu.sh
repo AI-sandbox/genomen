@@ -1,7 +1,6 @@
 #!/bin/bash
-#SBATCH --job-name=metaprs_eval
+#SBATCH --job-name=genomen_eval_gpu
 #SBATCH --partition=gpu
-#SBATCH --mail-user=christho@stanford.edu
 #SBATCH --nodes=1
 #SBATCH --mem=178gb
 #SBATCH --ntasks=1
@@ -13,8 +12,7 @@
 
 pwd; hostname; date
 export PYTHONPATH=$(pwd)
-uv run python genomen/tools/multi_phenotype/train/train_multiple_phenotypes.py --task_id "${SLURM_ARRAY_TASK_ID}" --use_phenotype_config True --backend "gpu"
+uv run python tools/multi_phenotype/train/train_multiple_phenotypes.py --task_id "${SLURM_ARRAY_TASK_ID}" --use_phenotype_config True --backend "gpu"
 
 date
-
 echo "Done"

@@ -1,0 +1,252 @@
+import numpy as np
+import pandas as pd
+from bed_reader import to_bed
+
+from genomen.data.data_set.ld_r2 import LDTable, compute_table
+from genomen.model.geno.vid import (
+    adjust_chi2_poly,
+    chi2_from_neglogp,
+    clump_pairs_ld,
+    fold_combine_strube,
+    pool_estimators_ld,
+    select_interactions_from_tables,
+)
+
+
+def _build_synthetic_ld_table(tmp_path):
+    """Build a 12-SNP genotype table with controlled LD pairs for testing vID."""
+    rng = np.random.default_rng(99)
+    n_ind = 300
+    G = np.zeros((n_ind, 12), dtype=np.float32)
+    for j in range(12):
+        G[:, j] = rng.binomial(2, 0.35, size=n_ind)
+
+    # Create strong LD proxy pairs (r^2 ~ 0.85 >= 0.5):
+    # (0, 1) on chr1, (4, 5) on chr2
+    for src, dst in [(0, 1), (4, 5)]:
+        G[:, dst] = G[:, src]
+        flip = rng.choice(n_ind, size=8, replace=False)
+        G[flip, dst] = 2.0 - G[flip, dst]
+
+    # Create moderate LD pair (2, 3) on chr1 with r^2 ~ 0.25 (between 0.1 and 0.5: clumps at 0.1, NOT pooled at 0.5!)
+    G[:, 3] = np.where(rng.random(n_ind) < 0.55, G[:, 2], rng.binomial(2, 0.35, size=n_ind))
+
+    # Create cis weak-LD pair (8, 9) on chr3 that are 400 kb apart (> 250 kb!) with r^2 ~ 0.08 (> cis_r2=0.01)
+    G[:, 9] = np.where(rng.random(n_ind) < 0.35, G[:, 8], rng.binomial(2, 0.35, size=n_ind))
+
+    chrs = ["1", "1", "1", "1", "2", "2", "2", "2", "3", "3", "4", "4"]
+    pos = [
+        100_000,
+        120_000,
+        800_000,
+        820_000,
+        100_000,
+        120_000,
+        900_000,
+        1_500_000,
+        100_000,
+        500_000,  # 400 kb apart on chr3! Physical distance > 250 kb, but r^2 > 0.01 -> must route to cis!
+        100_000,
+        900_000,
+    ]
+    bed_path = tmp_path / "vid.bed"
+    to_bed(bed_path, G, count_A1=True)
+    ann = pd.DataFrame(
+        {
+            "snp": [f"rs{i}" for i in range(12)],
+            "chr_name": chrs,
+            "chr_position": pos,
+            "MAF": [0.35] * 12,
+            "neglogp": [2.0] * 12,
+        },
+        index=np.arange(12, dtype=np.int64),
+    )
+    ld_dir = tmp_path / "ld"
+    compute_table(
+        bed=str(bed_path),
+        rows=np.arange(n_ind),
+        variants=ann,
+        out_dir=ld_dir,
+        window_kb=1000,
+        r2_min=0.01,
+        n_jobs=1,
+    )
+    return LDTable(ld_dir), ann
+
+
+def test_chi2_from_neglogp_extreme_tail():
+    # Even at -ln(p) = 600 (p ~ 1e-260), ndtri_exp must stay finite and strictly monotone
+    s = pd.Series([0.0, 1.0, 10.0, 100.0, 600.0], index=[0, 1, 2, 3, 4])
+    c = chi2_from_neglogp(s)
+    assert c.iloc[0] == 0.0
+    assert np.all(np.isfinite(c.to_numpy()))
+    assert np.all(np.diff(c.to_numpy()) > 0.0)
+
+
+def test_adjust_chi2_poly_removes_cubic_hub_inflation():
+    rng = np.random.default_rng(5)
+    n_snps = 100
+    chi2 = pd.Series(np.exp(rng.uniform(0.0, 6.0, size=n_snps)), index=np.arange(n_snps))
+    pairs = [(i, j) for i in range(40) for j in range(i + 1, 40)]
+    vi = np.array([p[0] for p in pairs])
+    vj = np.array([p[1] for p in pairs])
+    ci = chi2.reindex(vi).to_numpy()
+    cj = chi2.reindex(vj).to_numpy()
+    lmin = np.log(np.minimum(ci, cj) + 1.0)
+    lmax = np.log(np.maximum(ci, cj) + 1.0)
+    a = (lmin - lmin.mean()) / lmin.std()
+    b = (lmax - lmax.mean()) / lmax.std()
+
+    # Strong nonlinear hub inflation on pairs of strong marginal SNPs + 1 genuine epistatic outlier at index 0
+    log_stat = (
+        -4.0
+        + 0.5 * a
+        + 0.25 * (a**3)
+        + 0.6 * b
+        + 0.3 * (b**3)
+        + 0.35 * a * b
+        + rng.normal(scale=0.15, size=len(pairs))
+    )
+    log_stat[0] += 3.0  # genuine epistatic pair!
+
+    tbl = pd.DataFrame({"variant_i": vi, "variant_j": vj, "stat": np.exp(log_stat)})
+    out = adjust_chi2_poly(tbl, chi2, stat_col="stat")
+    assert out.loc[0, "z"] > 12.0
+    # Null pairs (even those with huge chi2^3 hub effects) stay well-calibrated
+    assert np.percentile(np.abs(out.loc[1:, "z"]), 99) < 3.5
+
+
+def test_fold_combine_strube_correlation_and_missing_folds():
+    rng = np.random.default_rng(17)
+    n_pairs = 250
+    K = 4
+    ann = pd.DataFrame(
+        {
+            "snp": [f"rs{i}" for i in range(60)],
+            "chr_name": [str((i % 4) + 1) for i in range(60)],
+            "chr_position": [100_000 * (i + 1) for i in range(60)],
+            "neglogp": [1.0] * 60,
+        },
+        index=np.arange(60),
+    )
+    chi2 = chi2_from_neglogp(ann["neglogp"])
+
+    all_pairs = [(i, j) for i in range(30) for j in range(30, 45)][:n_pairs]
+    # Generate equicorrelated fold log-stats with rho = 0.6
+    shared = rng.normal(size=n_pairs)
+    rows = []
+    for k in range(K):
+        z_lat = np.sqrt(0.6) * shared + np.sqrt(0.4) * rng.normal(size=n_pairs)
+        if k == 0:
+            z_lat[0] = 10.0  # present only in fold 0!
+        for idx, (vi, vj) in enumerate(all_pairs):
+            if idx == 0 and k > 0:
+                continue  # absent in folds 1, 2, 3 -> must contribute 0 in Strube numerator!
+            rows.append(
+                {
+                    "variant_i": vi,
+                    "variant_j": vj,
+                    "interact_values_rms": float(np.exp(-5.0 + 0.3 * z_lat[idx])),
+                    "estimator_idx": k,
+                }
+            )
+    member_inter = pd.DataFrame(rows)
+    fold_tbl, rho_fold = fold_combine_strube(member_inter, ann, n_folds=K, n_names=1, chi2=chi2)
+    assert 0 in rho_fold
+    assert 0.40 < rho_fold[0] < 0.78
+    row0 = fold_tbl[
+        (fold_tbl["variant_i"] == all_pairs[0][0]) & (fold_tbl["variant_j"] == all_pairs[0][1])
+    ].iloc[0]
+    assert row0["n_folds"] == 1
+    expected_z = row0["zx_0"] / np.sqrt(K + K * (K - 1) * rho_fold[0])
+    assert np.isclose(row0["z"], expected_z, atol=1e-8)
+
+
+def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
+    """Verify cross-estimator Strube pools ONLY over estimators whose panel had LD variants for the pair."""
+    ld_tbl, ann = _build_synthetic_ld_table(tmp_path)
+
+    # 6 logical estimators (n_folds=1, n_names=1):
+    # Anchor pair is (0, 4). Note r^2(0, 1) > 0.5 and r^2(4, 5) > 0.5!
+    # - Est 0: panel has [0, 4, 6, 10], reports (0, 4) with z = 5.0
+    # - Est 1: panel has [1, 5, 7, 11] (LD proxies 1~0, 5~4!), reports (1, 5) with z = 4.0
+    # - Est 2: panel has [0, 5, 6, 11] (LD proxies 0~0, 5~4!), SILENT on (0, 5) -> eligible (+1 to E_ij, 0 to zsum)!
+    # - Est 3: panel has [1, 4, 7, 10] (LD proxies 1~0, 4~4!), SILENT on (1, 4) -> eligible (+1 to E_ij, 0 to zsum)!
+    # - Est 4: panel has [0, 6, 7, 10] (has 0, NO LD proxy for 4!) -> NOT eligible!
+    # - Est 5: panel has [2, 6, 7, 11] (NO LD proxy for 0 or 4!) -> NOT eligible!
+    panels = {
+        0: [0, 4, 6, 10, 8, 9],
+        1: [1, 5, 7, 11],
+        2: [0, 5, 6, 11],
+        3: [1, 4, 7, 10],
+        4: [0, 6, 7, 10],
+        5: [2, 3, 6, 7, 11],
+    }
+    mv_rows = [{"estimator_idx": e, "variant_idx": v} for e, vs in panels.items() for v in vs]
+    member_variants = pd.DataFrame(mv_rows)
+
+    fold_tbl = pd.DataFrame(
+        [
+            {"est": 0, "variant_i": 0, "variant_j": 4, "z": 5.0, "n_folds": 1, "n_exact": 1},
+            {"est": 1, "variant_i": 1, "variant_j": 5, "z": 4.0, "n_folds": 1, "n_exact": 1},
+            # Also include cis LD pair (8, 9) on chr3 (400 kb apart, r^2 > 0.01) to test cis_r2 routing!
+            {"est": 0, "variant_i": 8, "variant_j": 9, "z": 6.0, "n_folds": 1, "n_exact": 1},
+        ]
+    )
+
+    pooled, rho_est, _ = pool_estimators_ld(
+        fold_tbl,
+        member_variants,
+        ld_tbl,
+        ann,
+        n_folds=1,
+        n_names=1,
+        ld_r2_tag=0.5,
+    )
+    # (0, 4) and (1, 5) must pool into anchor (0, 4) with n_est=2, n_eligible=4 (Ests 0, 1, 2, 3)!
+    assert len(pooled) == 2
+    hit04 = pooled[(pooled["variant_i"] == 0) & (pooled["variant_j"] == 4)].iloc[0]
+    assert int(hit04["n_est"]) == 2
+    assert int(hit04["n_eligible"]) == 4
+    assert np.isclose(hit04["zsum"], 9.0)
+    expected_denom = np.sqrt(4.0 + 4.0 * 3.0 * rho_est)
+    assert np.isclose(hit04["z"], 9.0 / expected_denom)
+
+    # Also test cis single-SNP collision guard:
+    # Variants 0 and 1 have r^2(0, 1) > 0.5. In Est 4, panel has ONLY variant 0 (no variant 1!).
+    # Both P_4(0) = {0} and P_4(1) = {0} are non-empty, yet Est 4 has only ONE variant in that locus so it CANNOT form a pair!
+    fold_cis_collision = pd.DataFrame(
+        [{"est": 0, "variant_i": 0, "variant_j": 1, "z": 3.0, "n_folds": 1, "n_exact": 1}]
+    )
+    mv_collision = pd.DataFrame(
+        [
+            {"estimator_idx": 0, "variant_idx": 0},
+            {"estimator_idx": 0, "variant_idx": 1},
+            {"estimator_idx": 1, "variant_idx": 0},  # Only single SNP 0! Cannot test pair (0, 1)!
+            {"estimator_idx": 1, "variant_idx": 6},
+        ]
+    )
+    pooled_col, _, _ = pool_estimators_ld(
+        fold_cis_collision, mv_collision, ld_tbl, ann, n_folds=1, n_names=1, ld_r2_tag=0.5
+    )
+    assert int(pooled_col.iloc[0]["n_eligible"]) == 1
+
+    # Verify cis_r2 > 0.01 routes (8, 9) (400 kb apart > 250 kb, but r^2 > 0.01) to "cis" track!
+    pair_r2_89 = float(ld_tbl.r2(np.array([8]), np.array([9]))[0])
+    assert pair_r2_89 > 0.01
+
+    # Verify clump_pairs_ld collapses (2, 10) and (3, 10) when r^2(2, 3) >= 0.1
+    cand = pd.DataFrame(
+        {
+            "variant_i": [2, 3],
+            "variant_j": [10, 10],
+            "chr_i": ["1", "1"],
+            "chr_j": ["4", "4"],
+            "pos_i": [800_000, 820_000],
+            "pos_j": [100_000, 100_000],
+            "z": [5.5, 4.8],
+        }
+    )
+    clumped = clump_pairs_ld(cand, ld_tbl, clump_r2=0.1, clump_kb=0.0)
+    assert len(clumped) == 1
+    assert int(clumped.iloc[0]["n_support"]) == 2

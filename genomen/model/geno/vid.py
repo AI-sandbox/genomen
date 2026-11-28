@@ -1,0 +1,934 @@
+"""Variant Interaction Discovery (vID): Strube fold & LD-pooled cross-estimator testing.
+
+Implements the four-stage vID calibration pipeline for tree-ensemble SHAP interactions:
+1. Per-fold cubic marginal chi-square adjustment (`chi2_poly`) with robust median/MAD z-scores.
+2. Within-estimator fold Strube aggregation accounting for training-sample overlap (`rho_fold`).
+3. Cross-estimator LD-aware Strube pooling over panel-eligible estimators (`E_ij`, `rho_est`).
+4. LD-based cis/trans track routing (`r^2 > cis_r2`), Benjamini-Hochberg FDR, and LD clumping.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Literal
+
+import fire
+import numpy as np
+import pandas as pd
+from scipy import special, stats
+from scipy.stats import spearmanr
+
+from ...data.data_set.ld_r2 import LDTable
+
+EPS = 1e-12
+
+
+def _ols_with_intercept(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    Xd = np.column_stack([np.ones(len(X), dtype=np.float64), X])
+    coef, *_ = np.linalg.lstsq(Xd, y, rcond=None)
+    return coef
+
+
+def _robust_z(resid: np.ndarray) -> np.ndarray:
+    med = float(np.nanmedian(resid))
+    sigma = float(1.4826 * np.nanmedian(np.abs(resid - med)))
+    if not np.isfinite(sigma) or sigma <= 0.0:
+        sd = float(np.nanstd(resid))
+        sigma = sd if (np.isfinite(sd) and sd > 0.0) else 1.0
+    return (resid - med) / sigma
+
+
+def _spearman_to_pearson(rs: float) -> float:
+    """Pearson correlation implied by Spearman rank correlation for bivariate normal data."""
+    if not np.isfinite(rs):
+        return 0.0
+    return float(2.0 * np.sin(np.pi * float(rs) / 6.0))
+
+
+def _bh_mask(p: np.ndarray, fdr: float) -> np.ndarray:
+    p = np.asarray(p, dtype=np.float64)
+    keep = np.zeros(len(p), dtype=bool)
+    if len(p) == 0:
+        return keep
+    order = np.argsort(p, kind="stable")
+    passed = p[order] <= fdr * np.arange(1, len(p) + 1) / len(p)
+    if passed.any():
+        keep[order[: np.flatnonzero(passed).max() + 1]] = True
+    return keep
+
+
+def chi2_from_neglogp(neglogp: pd.Series) -> pd.Series:
+    """Convert natural-log two-sided p-values (`-ln p`) to 1-df chi-square statistics."""
+    L = pd.to_numeric(neglogp, errors="coerce").astype(np.float64).clip(lower=0.0)
+    arr = L.to_numpy()
+    z = -special.ndtri_exp(-arr - np.log(2.0))
+    chi2 = np.where(arr > 0.0, z * z, 0.0)
+    return pd.Series(chi2, index=neglogp.index, dtype=np.float64).fillna(0.0)
+
+
+def snp_chi2(ann: pd.DataFrame, sumstats: str | Path | None = None) -> pd.Series:
+    """Return per-variant 1-df marginal chi-square indexed by `ann.index`."""
+    if sumstats is not None:
+        ss = pd.read_csv(sumstats, sep=r"\s+", usecols=["ID", "CHISQ"], low_memory=False)
+        ss = ss.drop_duplicates("ID").set_index("ID")["CHISQ"].astype(np.float64)
+        c = pd.Series(ss.reindex(ann["snp"].values).to_numpy(), index=ann.index, dtype=np.float64)
+        if "neglogp" in ann.columns:
+            c = c.fillna(chi2_from_neglogp(ann["neglogp"]))
+        return c.fillna(0.0)
+    if "neglogp" in ann.columns:
+        return chi2_from_neglogp(ann["neglogp"])
+    raise ValueError("No external sumstats given and no 'neglogp' column found in annotation_df.")
+
+
+def adjust_chi2_poly(
+    tbl: pd.DataFrame,
+    chi2: pd.Series,
+    *,
+    stat_col: str = "stat",
+) -> pd.DataFrame:
+    """Fit the `chi2_poly` cubic marginal-strength null model and add robust `z` and `p`."""
+    out = tbl.copy()
+    s = out[stat_col].to_numpy(dtype=np.float64)
+    ok = np.isfinite(s) & (s > 0.0)
+    y = np.full(len(out), np.nan, dtype=np.float64)
+    y[ok] = np.log(s[ok] + EPS)
+
+    vi = out["variant_i"].to_numpy()
+    vj = out["variant_j"].to_numpy()
+    ci = chi2.reindex(vi).fillna(0.0).to_numpy(dtype=np.float64)
+    cj = chi2.reindex(vj).fillna(0.0).to_numpy(dtype=np.float64)
+    lmin = np.log(np.minimum(ci, cj) + 1.0)
+    lmax = np.log(np.maximum(ci, cj) + 1.0)
+
+    a = (lmin - np.nanmean(lmin)) / (np.nanstd(lmin) + 1e-9)
+    b = (lmax - np.nanmean(lmax)) / (np.nanstd(lmax) + 1e-9)
+    X_full = np.column_stack([a, a * a, a * a * a, b, b * b, b * b * b, a * b])
+
+    resid = np.full(len(out), np.nan, dtype=np.float64)
+    good = ok & np.isfinite(X_full).all(axis=1)
+    n_good = int(good.sum())
+    if n_good >= 16:
+        coef = _ols_with_intercept(X_full[good], y[good])
+        resid[good] = y[good] - (coef[0] + X_full[good] @ coef[1:])
+    elif n_good >= 6:
+        X_lin = np.column_stack([a, b])
+        coef = _ols_with_intercept(X_lin[good], y[good])
+        resid[good] = y[good] - (coef[0] + X_lin[good] @ coef[1:])
+    elif n_good > 0:
+        resid[good] = y[good] - float(np.nanmean(y[good]))
+
+    z = np.full(len(out), np.nan, dtype=np.float64)
+    if n_good > 0:
+        z[good] = _robust_z(resid[good])
+    out["z"] = z
+    out["p"] = stats.norm.sf(z)
+    return out
+
+
+def fold_combine_strube(
+    member_interactions: pd.DataFrame,
+    ann: pd.DataFrame,
+    *,
+    n_folds: int,
+    n_names: int,
+    chi2: pd.Series,
+    stat_col: str = "interact_values_rms",
+) -> tuple[pd.DataFrame, dict[int, float]]:
+    """Compute per-(estimator, fold) `chi2_poly` z-scores and combine folds via Strube."""
+    K = max(int(n_folds), 1)
+    n_names = max(int(n_names), 1)
+
+    vi_raw = member_interactions["variant_i"].to_numpy(dtype=np.int64)
+    vj_raw = member_interactions["variant_j"].to_numpy(dtype=np.int64)
+    lo = np.minimum(vi_raw, vj_raw)
+    hi = np.maximum(vi_raw, vj_raw)
+    keep_nondeg = lo != hi
+
+    rounds = member_interactions["estimator_idx"].to_numpy(dtype=np.int64) // n_names
+    work = pd.DataFrame(
+        {
+            "variant_i": lo[keep_nondeg],
+            "variant_j": hi[keep_nondeg],
+            "stat": member_interactions[stat_col].to_numpy(dtype=np.float64)[keep_nondeg],
+            "est": (rounds // K)[keep_nondeg],
+            "fold": (rounds % K)[keep_nondeg],
+        }
+    )
+    work = work[np.isfinite(work["stat"]) & (work["stat"] > 0.0)]
+    if work.empty:
+        empty = pd.DataFrame(columns=["est", "variant_i", "variant_j", "z", "n_folds", "n_exact"])
+        return empty, {}
+
+    fold_frames = []
+    for (est_id, fold_id), grp in work.groupby(["est", "fold"], sort=True):
+        agg = grp.groupby(["variant_i", "variant_j"], as_index=False)["stat"].mean()
+        adj = adjust_chi2_poly(agg, chi2, stat_col="stat")
+        fold_frames.append(
+            adj[["variant_i", "variant_j", "z"]].assign(est=int(est_id), fold=int(fold_id))
+        )
+    fz = pd.concat(fold_frames, ignore_index=True)
+    chrom_ser = ann["chr_name"].astype(str)
+
+    parts = []
+    rho_fold: dict[int, float] = {}
+    for est_id, fz_e in fz.groupby("est", sort=True):
+        est_int = int(est_id)
+        if K == 1:
+            rho_fold[est_int] = 0.0
+            part = fz_e[["variant_i", "variant_j", "z"]].copy()
+            part.insert(0, "est", est_int)
+            part["n_folds"] = 1
+            part["n_exact"] = 1
+            parts.append(part.reset_index(drop=True))
+            continue
+
+        exact = fz_e.pivot_table(
+            index=["variant_i", "variant_j"], columns="fold", values="z", aggfunc="first"
+        ).reindex(columns=range(K))
+        pairs = exact.index
+        Z = exact.to_numpy(dtype=np.float64)
+
+        p_vi = pairs.get_level_values(0).to_numpy()
+        p_vj = pairs.get_level_values(1).to_numpy()
+        unlinked = chrom_ser.reindex(p_vi).to_numpy() != chrom_ser.reindex(p_vj).to_numpy()
+
+        cs = []
+        for a in range(K):
+            for b in range(a + 1, K):
+                both = np.isfinite(Z[:, a]) & np.isfinite(Z[:, b])
+                m_unl = both & unlinked
+                mask = m_unl if int(m_unl.sum()) > 10 else both
+                if int(mask.sum()) > 10:
+                    rs = spearmanr(Z[mask, a], Z[mask, b]).statistic
+                    cs.append(_spearman_to_pearson(rs))
+        rho = float(np.clip(np.nanmedian(cs), 0.0, 0.999)) if cs else 0.0
+        rho_fold[est_int] = rho
+
+        Zs = np.where(np.isnan(Z), 0.0, Z)
+        denom = np.sqrt(K + K * (K - 1) * rho)
+        part = pd.DataFrame(
+            {
+                "est": est_int,
+                "variant_i": p_vi,
+                "variant_j": p_vj,
+                "z": Zs.sum(axis=1) / denom,
+                "n_folds": (~np.isnan(Z)).sum(axis=1),
+                "n_exact": (~np.isnan(Z)).sum(axis=1),
+            }
+        )
+        for k in range(K):
+            part[f"zx_{k}"] = Z[:, k]
+        parts.append(part)
+
+    return pd.concat(parts, ignore_index=True), rho_fold
+
+
+def _estimate_rho_est(
+    t: pd.DataFrame,
+    links: pd.DataFrame | None,
+    *,
+    chrom: pd.Series,
+    pos: pd.Series,
+    z_null: float = 1.96,
+    z_signal: float = 4.0,
+    unlinked_kb: float = 1000.0,
+    min_links: int = 500,
+) -> tuple[float, str, dict]:
+    """Estimate cross-estimator null correlation `rho_est` via null-filtered Spearman-sin."""
+    multi = t[t.duplicated(["variant_i", "variant_j"], keep=False)][
+        ["variant_i", "variant_j", "est", "z"]
+    ]
+    tup = multi.merge(multi, on=["variant_i", "variant_j"], suffixes=("_a", "_b"))
+    tup = tup[tup["est_a"] < tup["est_b"]]
+
+    signal_snps = np.unique(t.loc[t["z"] > z_signal, ["variant_i", "variant_j"]].to_numpy())
+
+    def _unlinked_to_signal(vi: np.ndarray, vj: np.ndarray) -> np.ndarray:
+        if len(signal_snps) == 0 or len(vi) == 0:
+            return np.ones(len(vi), dtype=bool)
+        sc = chrom.reindex(signal_snps).to_numpy()
+        sp = pos.reindex(signal_snps).to_numpy(dtype=np.int64)
+        ok = np.ones(len(vi), dtype=bool)
+        for v in (vi, vj):
+            vc = chrom.reindex(v).to_numpy()
+            vp = pos.reindex(v).to_numpy(dtype=np.int64)
+            df = pd.DataFrame({"c": vc, "p": vp, "k": np.arange(len(v))})
+            for c, g in df.groupby("c"):
+                sps = np.sort(sp[sc == c])
+                if len(sps) == 0:
+                    continue
+                gp = g["p"].to_numpy()
+                k = np.searchsorted(sps, gp)
+                lo_d = np.abs(gp - sps[np.clip(k - 1, 0, len(sps) - 1)])
+                hi_d = np.abs(sps[np.clip(k, 0, len(sps) - 1)] - gp)
+                ok[g["k"].to_numpy()[np.minimum(lo_d, hi_d) <= unlinked_kb * 1000.0]] = False
+        return ok
+
+    za = tup["z_a"].to_numpy(dtype=np.float64)
+    zb = tup["z_b"].to_numpy(dtype=np.float64)
+    nul = (
+        (np.abs(za) < z_null)
+        & (np.abs(zb) < z_null)
+        & _unlinked_to_signal(tup["variant_i"].to_numpy(), tup["variant_j"].to_numpy())
+    )
+    rhos: dict[str, float | int] = {
+        "n_exact_tuples": int(len(tup)),
+        "n_null_tuples": int(nul.sum()),
+        "spearman": (
+            max(_spearman_to_pearson(spearmanr(za, zb).statistic), 0.0) if len(tup) > 10 else 0.0
+        ),
+        "spearman_null": (
+            max(_spearman_to_pearson(spearmanr(za[nul], zb[nul]).statistic), 0.0)
+            if int(nul.sum()) > 10
+            else 0.0
+        ),
+    }
+
+    if links is not None and len(links) > 0:
+        la = links["z_a"].to_numpy(dtype=np.float64)
+        lb = links["z_b"].to_numpy(dtype=np.float64)
+        lnul = (
+            (np.abs(la) < z_null)
+            & (np.abs(lb) < z_null)
+            & _unlinked_to_signal(links["vi_a"].to_numpy(), links["vj_a"].to_numpy())
+        )
+        rhos["n_link_tuples"] = int(len(links))
+        rhos["n_link_null"] = int(lnul.sum())
+        if int(lnul.sum()) >= min_links:
+            val = max(_spearman_to_pearson(spearmanr(la[lnul], lb[lnul]).statistic), 0.0)
+            rhos["links_spearman_null"] = val
+            return float(np.clip(val, 0.0, 0.999)), "links_spearman_null", rhos
+        if int(lnul.sum()) > 20:
+            rhos["links_spearman_null_small"] = max(
+                _spearman_to_pearson(spearmanr(la[lnul], lb[lnul]).statistic), 0.0
+            )
+
+    if int(nul.sum()) >= 50:
+        return float(np.clip(float(rhos["spearman_null"]), 0.0, 0.999)), "spearman_null", rhos
+    if links is not None and (len(tup) + len(links)) > 10:
+        all_a = np.r_[za, links["z_a"].to_numpy(dtype=np.float64)]
+        all_b = np.r_[zb, links["z_b"].to_numpy(dtype=np.float64)]
+        val = max(_spearman_to_pearson(spearmanr(all_a, all_b).statistic), 0.0)
+        rhos["combined_spearman"] = val
+        return float(np.clip(val, 0.0, 0.999)), "combined_spearman", rhos
+    if len(tup) > 10:
+        return float(np.clip(float(rhos["spearman"]), 0.0, 0.999)), "spearman", rhos
+    return 0.0, "zero_fallback", rhos
+
+
+def _panel_eligibility_counts(
+    anchor_vi: np.ndarray,
+    anchor_vj: np.ndarray,
+    member_variants: pd.DataFrame,
+    ld_tbl: LDTable,
+    *,
+    n_folds: int,
+    n_names: int,
+    ld_r2_tag: float,
+    ann: pd.DataFrame,
+) -> tuple[np.ndarray, int]:
+    """Compute `E_ij`: count of logical estimators whose panel has distinct LD tags for `(i, j)`.
+
+    An estimator `e` is eligible for pair `(i, j)` iff its variant subset `V_e` contains
+    at least one variant `u in V_e` with `r^2(i, u) >= ld_r2_tag` and at least one variant
+    `v in V_e` (`v != u`) with `r^2(j, v) >= ld_r2_tag`.
+    """
+    K = max(int(n_folds), 1)
+    n_names = max(int(n_names), 1)
+    mv_est = (member_variants["estimator_idx"].to_numpy(dtype=np.int64) // n_names) // K
+    mv_var = member_variants["variant_idx"].to_numpy(dtype=np.int64)
+
+    ests = np.sort(np.unique(mv_est))
+    E = len(ests)
+    if E <= 1:
+        return np.ones(len(anchor_vi), dtype=np.int64), max(E, 1)
+
+    est_slot = np.searchsorted(ests, mv_est)
+    U = np.unique(np.r_[mv_var, anchor_vi.astype(np.int64), anchor_vj.astype(np.int64)])
+    n_U = len(U)
+    n_words = (E + 63) // 64
+
+    mv_u = np.searchsorted(U, mv_var)
+    word_idx = est_slot >> 6
+    bit_mask = np.uint64(1) << (est_slot & 63).astype(np.uint64)
+
+    bits_exact = np.zeros((n_U, n_words), dtype=np.uint64)
+    for w in range(n_words):
+        m = word_idx == w
+        if m.any():
+            np.bitwise_or.at(bits_exact[:, w], mv_u[m], bit_mask[m])
+
+    vi_ld, vj_ld, _ = ld_tbl.pairs_among(U, ld_r2_tag)
+    ai = np.searchsorted(U, vi_ld)
+    bi = np.searchsorted(U, vj_ld)
+
+    bits_tag = bits_exact.copy()
+    if len(ai) > 0:
+        for w in range(n_words):
+            np.bitwise_or.at(bits_tag[:, w], ai, bits_exact[bi, w])
+            np.bitwise_or.at(bits_tag[:, w], bi, bits_exact[ai, w])
+
+    ui = np.searchsorted(U, anchor_vi.astype(np.int64))
+    uj = np.searchsorted(U, anchor_vj.astype(np.int64))
+    both_bits = bits_tag[ui] & bits_tag[uj]
+
+    # Popcount uint64 bitmasks across words
+    counts = np.zeros(len(anchor_vi), dtype=np.int64)
+    for w in range(n_words):
+        counts += np.bitwise_count(both_bits[:, w]).astype(np.int64)
+
+    # Guard against cis single-SNP collision where P_e(i) == P_e(j) == {u} (only possible within 2 * window_bp)
+    meta = getattr(ld_tbl, "meta", None) or {}
+    window_bp = int(float(meta.get("window_kb", 1000.0)) * 1000.0)
+    chrom = ann["chr_name"].astype(str)
+    pos = ann["chr_position"].astype(np.int64)
+    ci = chrom.reindex(anchor_vi).to_numpy()
+    cj = chrom.reindex(anchor_vj).to_numpy()
+    pi = pos.reindex(anchor_vi).to_numpy()
+    pj = pos.reindex(anchor_vj).to_numpy()
+    cis_close = np.flatnonzero((ci == cj) & (np.abs(pi - pj) <= 2 * window_bp))
+    if len(cis_close) > 0 and len(ai) > 0:
+        # Build CSR of LD proxies in U (including self) only when close cis anchors exist
+        src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
+        dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
+        ord_s = np.argsort(src, kind="mergesort")
+        src, dst = src[ord_s], dst[ord_s]
+        ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
+        # Exact panel membership lookup per (u_idx, e_slot)
+        panel_sets = [set(mv_u[est_slot == e].tolist()) for e in range(E)]
+        for idx_row in cis_close:
+            u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
+            prox_a = dst[ptr[u_a] : ptr[u_a + 1]]
+            prox_b = dst[ptr[u_b] : ptr[u_b + 1]]
+            valid_e = 0
+            for e in range(E):
+                if not ((int(both_bits[idx_row, e >> 6]) >> (e & 63)) & 1):
+                    continue
+                pa = [x for x in prox_a if x in panel_sets[e]]
+                if not pa:
+                    continue
+                pb = [x for x in prox_b if x in panel_sets[e]]
+                if not pb:
+                    continue
+                if len(pa) == 1 and len(pb) == 1 and pa[0] == pb[0]:
+                    continue
+                valid_e += 1
+            counts[idx_row] = valid_e
+
+    return np.maximum(counts, 1), E
+
+
+def pool_estimators_ld(
+    t: pd.DataFrame,
+    member_variants: pd.DataFrame,
+    ld_tbl: LDTable,
+    ann: pd.DataFrame,
+    *,
+    n_folds: int,
+    n_names: int,
+    ld_r2_tag: float = 0.5,
+) -> tuple[pd.DataFrame, float, dict]:
+    """Pool fold-level `Z_e` across panel-eligible estimators via LD-matched Strube."""
+    t = t.reset_index(drop=True)
+    if t.empty:
+        return t.copy(), 0.0, {"rho_est": 0.0, "n_groups": 0}
+
+    lo = np.minimum(t["variant_i"].to_numpy(np.int64), t["variant_j"].to_numpy(np.int64))
+    hi = np.maximum(t["variant_i"].to_numpy(np.int64), t["variant_j"].to_numpy(np.int64))
+    est = t["est"].to_numpy(np.int64)
+    z = t["z"].to_numpy(np.float64)
+
+    V = np.unique(np.r_[lo, hi])
+    vi_ld, vj_ld, r2_ld = ld_tbl.pairs_among(V, ld_r2_tag)
+
+    P = pd.DataFrame(
+        {
+            "v": np.r_[V, vi_ld, vj_ld],
+            "u": np.r_[V, vj_ld, vi_ld],
+            "r2": np.r_[np.ones(len(V), np.float32), r2_ld, r2_ld].astype(np.float32),
+        }
+    )
+    A = pd.DataFrame({"rid": np.arange(len(t)), "est": est, "a": lo, "b": hi})
+    E_df = A.merge(P.rename(columns={"v": "a", "u": "ua", "r2": "ra"}), on="a").merge(
+        P.rename(columns={"v": "b", "u": "ub", "r2": "rb"}), on="b"
+    )
+    E_df = E_df[E_df["ua"].to_numpy() != E_df["ub"].to_numpy()]
+    E_df = E_df.assign(
+        k=np.minimum(E_df["ua"].to_numpy(), E_df["ub"].to_numpy()),
+        l=np.maximum(E_df["ua"].to_numpy(), E_df["ub"].to_numpy()),
+    )
+    B = pd.DataFrame({"rid2": np.arange(len(t)), "est2": est, "k": lo, "l": hi, "z2": z})
+    M = E_df[["rid", "est", "k", "l", "ra", "rb"]].merge(B, on=["k", "l"])
+    del E_df
+    M = M[M["est"].to_numpy() != M["est2"].to_numpy()]
+    M = M.assign(
+        rmin=np.minimum(M["ra"].to_numpy(), M["rb"].to_numpy()),
+        rsum=M["ra"].to_numpy() + M["rb"].to_numpy(),
+    )
+    M = M.sort_values(
+        ["rid", "est2", "rmin", "rsum", "z2"],
+        ascending=[True, True, False, False, False],
+    ).drop_duplicates(["rid", "rid2"])
+
+    lk = M[M["rid"].to_numpy() < M["rid2"].to_numpy()]
+    lk = lk[
+        ~(
+            (lo[lk["rid"].to_numpy()] == lo[lk["rid2"].to_numpy()])
+            & (hi[lk["rid"].to_numpy()] == hi[lk["rid2"].to_numpy()])
+        )
+    ]
+    links = (
+        pd.DataFrame(
+            {
+                "z_a": z[lk["rid"].to_numpy()],
+                "z_b": z[lk["rid2"].to_numpy()],
+                "vi_a": lo[lk["rid"].to_numpy()],
+                "vj_a": hi[lk["rid"].to_numpy()],
+            }
+        )
+        if len(lk) > 0
+        else None
+    )
+
+    chrom = ann["chr_name"].astype(str)
+    pos = ann["chr_position"].astype(np.int64)
+    rho_est, rho_method_used, rhos = _estimate_rho_est(t, links, chrom=chrom, pos=pos)
+
+    used = np.zeros(len(t), dtype=bool)
+    has = np.zeros(len(t), dtype=bool)
+    m_rid = M["rid"].to_numpy(np.int64)
+    m_est2 = M["est2"].to_numpy(np.int64)
+    m_rid2 = M["rid2"].to_numpy(np.int64)
+    if len(m_rid) > 0:
+        has[m_rid] = True
+    starts = np.searchsorted(m_rid, np.arange(len(t) + 1))
+
+    order = np.argsort(-z, kind="stable")
+    groups: list[list[int]] = []
+    for r in order:
+        if used[r]:
+            continue
+        used[r] = True
+        g = [int(r)]
+        if has[r]:
+            done = {int(est[r])}
+            for q in range(starts[r], starts[r + 1]):
+                e2, r2_idx = int(m_est2[q]), int(m_rid2[q])
+                if e2 in done or used[r2_idx]:
+                    continue
+                used[r2_idx] = True
+                done.add(e2)
+                g.append(r2_idx)
+        groups.append(g)
+
+    anchors = np.array([g[0] for g in groups], dtype=np.int64)
+    m_rep = np.array([len(g) for g in groups], dtype=np.int64)
+    zsum = np.array([z[g].sum() for g in groups], dtype=np.float64)
+
+    anchor_vi = lo[anchors]
+    anchor_vj = hi[anchors]
+    e_elig, n_total_est = _panel_eligibility_counts(
+        anchor_vi,
+        anchor_vj,
+        member_variants,
+        ld_tbl,
+        n_folds=n_folds,
+        n_names=n_names,
+        ld_r2_tag=ld_r2_tag,
+        ann=ann,
+    )
+    e_denom = np.maximum(e_elig, m_rep)
+    denom = np.sqrt(e_denom + e_denom * (e_denom - 1) * rho_est)
+
+    out = t.iloc[anchors].reset_index(drop=True).copy()
+    out["variant_i"] = anchor_vi
+    out["variant_j"] = anchor_vj
+    out["z_anchor"] = z[anchors]
+    out["zsum"] = zsum
+    out["n_est"] = m_rep
+    out["n_eligible"] = e_denom
+    out["z"] = zsum / denom
+
+    multi = m_rep > 1
+    out["ests"] = ""
+    out["members"] = ""
+    idx_multi = np.flatnonzero(multi)
+    if len(idx_multi) > 0:
+        out.loc[idx_multi, "ests"] = [",".join(str(est[x]) for x in groups[q]) for q in idx_multi]
+        out.loc[idx_multi, "members"] = [
+            ";".join(f"{est[x]}:{lo[x]}-{hi[x]}" for x in groups[q]) for q in idx_multi
+        ]
+
+    info = {
+        "ld_r2_tag": float(ld_r2_tag),
+        "n_total_estimators": int(n_total_est),
+        "rho_method_used": rho_method_used,
+        "rho_est": float(rho_est),
+        "rho_estimates": rhos,
+        "n_tests_in": int(len(t)),
+        "n_groups": int(len(groups)),
+        "n_multi_est": int(multi.sum()),
+        "n_proxy_pairs": int(len(vi_ld)),
+    }
+    return out, float(rho_est), info
+
+
+def clump_pairs_ld(
+    tbl: pd.DataFrame,
+    ld_tbl: LDTable,
+    *,
+    clump_r2: float = 0.1,
+    clump_kb: float = 250.0,
+) -> pd.DataFrame:
+    """Greedy LD-aware locus clumping of pair calls in decreasing `z` order."""
+    if tbl.empty:
+        return tbl.assign(n_support=pd.Series(dtype=np.int64))
+
+    ordered = tbl.sort_values("z", ascending=False, kind="stable").reset_index(drop=True)
+    V = np.unique(
+        np.r_[ordered["variant_i"].to_numpy(np.int64), ordered["variant_j"].to_numpy(np.int64)]
+    )
+    adj: dict[int, set[int]] = {int(v): {int(v)} for v in V}
+    if clump_r2 > 0.0 and len(V) > 1:
+        a_ld, b_ld, _ = ld_tbl.pairs_among(V, clump_r2)
+        for u, v in zip(a_ld.tolist(), b_ld.tolist()):
+            adj[int(u)].add(int(v))
+            adj[int(v)].add(int(u))
+
+    h_bp = float(clump_kb) * 1000.0
+
+    def _same_locus(v1: int, c1: str, p1: int, v2: int, c2: str, p2: int) -> bool:
+        if v2 in adj.get(v1, ()):
+            return True
+        return h_bp > 0.0 and c1 == c2 and abs(p1 - p2) <= h_bp
+
+    kept_rows = []
+    kept_meta: list[tuple[int, str, int, int, str, int]] = []
+    absorbed: list[int] = []
+
+    vi_arr = ordered["variant_i"].to_numpy(np.int64)
+    vj_arr = ordered["variant_j"].to_numpy(np.int64)
+    ci_arr = ordered["chr_i"].astype(str).to_numpy()
+    cj_arr = ordered["chr_j"].astype(str).to_numpy()
+    pi_arr = ordered["pos_i"].to_numpy(np.int64)
+    pj_arr = ordered["pos_j"].to_numpy(np.int64)
+
+    for idx in range(len(ordered)):
+        vi, ci, pi = int(vi_arr[idx]), str(ci_arr[idx]), int(pi_arr[idx])
+        vj, cj, pj = int(vj_arr[idx]), str(cj_arr[idx]), int(pj_arr[idx])
+        hit = None
+        for k, (qvi, qci, qpi, qvj, qcj, qpj) in enumerate(kept_meta):
+            if (
+                _same_locus(vi, ci, pi, qvi, qci, qpi) and _same_locus(vj, cj, pj, qvj, qcj, qpj)
+            ) or (
+                _same_locus(vi, ci, pi, qvj, qcj, qpj) and _same_locus(vj, cj, pj, qvi, qci, qpi)
+            ):
+                hit = k
+                break
+        if hit is None:
+            kept_rows.append(idx)
+            kept_meta.append((vi, ci, pi, vj, cj, pj))
+            absorbed.append(1)
+        else:
+            absorbed[hit] += 1
+
+    out = ordered.iloc[kept_rows].reset_index(drop=True).copy()
+    out["n_support"] = np.asarray(absorbed, dtype=np.int64)
+    return out
+
+
+def select_interactions_from_tables(
+    member_interactions: pd.DataFrame,
+    member_variants: pd.DataFrame,
+    annotation_df: pd.DataFrame,
+    ld_table: LDTable | str | Path,
+    *,
+    n_folds: int = 1,
+    n_names: int = 1,
+    sumstats: str | Path | None = None,
+    fdr: float = 0.1,
+    ld_r2_tag: float = 0.5,
+    cis_r2: float = 0.01,
+    cis_kb: float = 250.0,
+    clump_r2: float = 0.1,
+    clump_kb: float = 250.0,
+    bh_scope: Literal["track", "all"] = "track",
+    top_k_columns: int = 300,
+    out_dir: str | Path | None = None,
+) -> dict:
+    """Run the complete Strube + LD-pooled vID interaction discovery pipeline on in-memory tables."""
+    if bh_scope not in ("track", "all"):
+        raise ValueError(f"bh_scope must be 'track' or 'all', got {bh_scope!r}")
+
+    ld_tbl = ld_table if isinstance(ld_table, LDTable) else LDTable(ld_table)
+    chi2 = snp_chi2(annotation_df, sumstats)
+
+    fold_tbl, rho_fold = fold_combine_strube(
+        member_interactions,
+        annotation_df,
+        n_folds=n_folds,
+        n_names=n_names,
+        chi2=chi2,
+    )
+    pooled, rho_est, ld_pool_info = pool_estimators_ld(
+        fold_tbl,
+        member_variants,
+        ld_tbl,
+        annotation_df,
+        n_folds=n_folds,
+        n_names=n_names,
+        ld_r2_tag=ld_r2_tag,
+    )
+
+    if pooled.empty:
+        empty_cols = [
+            "track",
+            "variant_i",
+            "variant_j",
+            "snp_i",
+            "chr_i",
+            "pos_i",
+            "snp_j",
+            "chr_j",
+            "pos_j",
+            "est",
+            "z",
+            "p_null",
+            "q_bh",
+            "n_est",
+            "n_eligible",
+            "pair_r2",
+            "cis",
+            "sig",
+        ]
+        empty_df = pd.DataFrame(columns=empty_cols)
+        summary = {
+            "adjustment": "chi2_poly",
+            "n_folds": int(max(n_folds, 1)),
+            "rho_fold": rho_fold,
+            "rho_est": 0.0,
+            "fdr": float(fdr),
+            "bh_scope": bh_scope,
+            "n_tests_trans": 0,
+            "n_tests_cis": 0,
+            "n_sig_trans": 0,
+            "n_sig_cis": 0,
+            "n_lead_trans": 0,
+            "n_lead_cis": 0,
+            "count_rule_a": 0,
+            "n_hc": 0,
+        }
+        if out_dir is not None:
+            out_p = Path(out_dir)
+            out_p.mkdir(parents=True, exist_ok=True)
+            empty_df.to_parquet(out_p / "pairs_all.parquet", index=False)
+            for fname in ("pairs_hc.tsv", "pairs_hc_ld.tsv", "pairs_sig.tsv", "pairs_columns.tsv"):
+                empty_df.to_csv(out_p / fname, sep="\t", index=False)
+            with open(out_p / "selection_summary.json", "w") as f:
+                json.dump(summary, f, indent=2)
+        return {
+            "summary": summary,
+            "pairs_all": empty_df,
+            "pairs_hc": empty_df,
+            "pairs_hc_ld": empty_df,
+            "pairs_sig": empty_df,
+            "pairs_columns": empty_df,
+        }
+
+    t = pooled.copy()
+    z_vals = t["z"].to_numpy(dtype=np.float64)
+    t["z"] = np.where(np.isfinite(z_vals), z_vals, 0.0)
+    t["p_null"] = stats.norm.sf(t["z"].to_numpy(dtype=np.float64))
+
+    a_i = annotation_df.reindex(t["variant_i"].to_numpy())
+    a_j = annotation_df.reindex(t["variant_j"].to_numpy())
+    t["snp_i"] = a_i["snp"].to_numpy()
+    t["chr_i"] = a_i["chr_name"].astype(str).to_numpy()
+    t["pos_i"] = a_i["chr_position"].to_numpy(dtype=np.int64)
+    t["snp_j"] = a_j["snp"].to_numpy()
+    t["chr_j"] = a_j["chr_name"].astype(str).to_numpy()
+    t["pos_j"] = a_j["chr_position"].to_numpy(dtype=np.int64)
+
+    pair_r2 = ld_tbl.r2(t["variant_i"].to_numpy(np.int64), t["variant_j"].to_numpy(np.int64))
+    t["pair_r2"] = pair_r2
+    same_chr = t["chr_i"] == t["chr_j"]
+    dist_bp = np.abs(t["pos_i"].to_numpy(np.int64) - t["pos_j"].to_numpy(np.int64))
+    t["cis"] = (pair_r2 > float(cis_r2)) | (
+        same_chr.to_numpy() & (dist_bp < float(cis_kb) * 1000.0)
+    )
+    t["track"] = np.where(t["cis"].to_numpy(), "cis", "trans")
+
+    t["sig"] = False
+    t["q_bh"] = np.nan
+    for tr in ("trans", "cis") if bh_scope == "track" else ("all",):
+        m = (t["track"] == tr).to_numpy() if tr != "all" else np.ones(len(t), dtype=bool)
+        if m.any():
+            p_sub = t.loc[m, "p_null"].to_numpy(dtype=np.float64)
+            t.loc[m, "sig"] = _bh_mask(p_sub, fdr)
+            t.loc[m, "q_bh"] = stats.false_discovery_control(p_sub, method="bh")
+
+    sig = t[t["sig"]].copy()
+    if len(sig) > 0:
+        clumped_tracks = [
+            clump_pairs_ld(sig[sig["track"] == tr], ld_tbl, clump_r2=clump_r2, clump_kb=clump_kb)
+            for tr in ("trans", "cis")
+            if (sig["track"] == tr).any()
+        ]
+        hc = pd.concat(clumped_tracks, ignore_index=True)
+    else:
+        hc = sig.assign(n_support=pd.Series(dtype=np.int64))
+
+    hc_ld = hc[hc["track"] == "trans"].reset_index(drop=True) if len(hc) > 0 else hc.copy()
+    trans_cand = t[t["track"] == "trans"].sort_values("z", ascending=False, kind="stable")
+    columns = clump_pairs_ld(
+        trans_cand.head(max(20 * int(top_k_columns), 1000)),
+        ld_tbl,
+        clump_r2=clump_r2,
+        clump_kb=clump_kb,
+    ).head(int(top_k_columns))
+
+    summary = {
+        "adjustment": "chi2_poly",
+        "n_folds": int(max(n_folds, 1)),
+        "rho_fold": {str(k): float(v) for k, v in rho_fold.items()},
+        "rho_est": float(rho_est),
+        "ld_r2_tag": float(ld_r2_tag),
+        "cis_r2": float(cis_r2),
+        "cis_kb": float(cis_kb),
+        "clump_r2": float(clump_r2),
+        "clump_kb": float(clump_kb),
+        "bh_scope": bh_scope,
+        "fdr": float(fdr),
+        "n_tests_trans": int((t["track"] == "trans").sum()),
+        "n_tests_cis": int((t["track"] == "cis").sum()),
+        "n_sig_trans": int((t["sig"] & (t["track"] == "trans")).sum()),
+        "n_sig_cis": int((t["sig"] & (t["track"] == "cis")).sum()),
+        "n_lead_trans": int(len(hc_ld)),
+        "n_lead_cis": int((hc["track"] == "cis").sum()) if len(hc) > 0 else 0,
+        "count_rule_a": int(len(hc_ld)),
+        "n_hc": int(len(sig)),
+        "min_p_trans": (
+            float(t.loc[t["track"] == "trans", "p_null"].min())
+            if (t["track"] == "trans").any()
+            else None
+        ),
+        "min_p_cis": (
+            float(t.loc[t["track"] == "cis", "p_null"].min())
+            if (t["track"] == "cis").any()
+            else None
+        ),
+        "ld_pool": ld_pool_info,
+    }
+
+    if out_dir is not None:
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        t.to_parquet(out_p / "pairs_all.parquet", index=False)
+        keep_cols = [
+            "track",
+            "variant_i",
+            "variant_j",
+            "snp_i",
+            "chr_i",
+            "pos_i",
+            "snp_j",
+            "chr_j",
+            "pos_j",
+            "est",
+            "z",
+            "z_anchor",
+            "zsum",
+            "p_null",
+            "q_bh",
+            "n_est",
+            "n_eligible",
+            "n_folds",
+            "n_support",
+            "pair_r2",
+            "cis",
+            "ests",
+            "members",
+        ]
+        for fname, frame in (
+            ("pairs_hc.tsv", hc),
+            ("pairs_hc_ld.tsv", hc_ld),
+            ("pairs_sig.tsv", sig),
+            ("pairs_columns.tsv", columns),
+        ):
+            cols_present = [c for c in keep_cols if c in frame.columns]
+            frame[cols_present].to_csv(out_p / fname, sep="\t", index=False)
+        with open(out_p / "selection_summary.json", "w") as f:
+            json.dump(summary, f, indent=2)
+
+    return {
+        "summary": summary,
+        "pairs_all": t,
+        "pairs_hc": hc,
+        "pairs_hc_ld": hc_ld,
+        "pairs_sig": sig,
+        "pairs_columns": columns,
+    }
+
+
+def select_interactions(
+    run_dir: str | Path,
+    ld_dir: str | Path,
+    *,
+    sumstats: str | Path | None = None,
+    fdr: float = 0.1,
+    ld_r2_tag: float = 0.5,
+    cis_r2: float = 0.01,
+    cis_kb: float = 250.0,
+    clump_r2: float = 0.1,
+    clump_kb: float = 250.0,
+    bh_scope: Literal["track", "all"] = "track",
+    top_k_columns: int = 300,
+    out_name: str = "selection",
+) -> dict:
+    """Run Strube + LD-pooled vID selection on a saved GenomEn run directory."""
+    import yaml
+
+    run_path = Path(run_dir)
+    ann_dir = run_path / "annotation" if (run_path / "annotation").exists() else run_path
+    ann = pd.read_parquet(ann_dir / "annotation_df.parquet")
+    member_inter = pd.read_parquet(ann_dir / "member_interactions.parquet")
+    member_vars = pd.read_parquet(ann_dir / "member_variants.parquet")
+
+    n_folds = 1
+    n_names = 1
+    cfg_file = run_path / "config.yml"
+    if cfg_file.exists():
+        with open(cfg_file) as f:
+            docs = list(yaml.safe_load_all(f))
+        geno_doc = next((d for d in docs if d and "GenomenModelConfig" in d), None)
+        if geno_doc is not None:
+            gc = geno_doc["GenomenModelConfig"].get("geno_config", {})
+            n_folds = max(int(gc.get("sample_folds") or 0), 1)
+            mc = gc.get("model_config", {})
+            names = mc.get("ensemble_estimator_names") or []
+            n_names = len(names) if names else 1
+
+    res = select_interactions_from_tables(
+        member_interactions=member_inter,
+        member_variants=member_vars,
+        annotation_df=ann,
+        ld_table=ld_dir,
+        n_folds=n_folds,
+        n_names=n_names,
+        sumstats=sumstats,
+        fdr=fdr,
+        ld_r2_tag=ld_r2_tag,
+        cis_r2=cis_r2,
+        cis_kb=cis_kb,
+        clump_r2=clump_r2,
+        clump_kb=clump_kb,
+        bh_scope=bh_scope,
+        top_k_columns=top_k_columns,
+        out_dir=run_path / out_name,
+    )
+    return res["summary"]
+
+
+if __name__ == "__main__":
+    fire.Fire(select_interactions)

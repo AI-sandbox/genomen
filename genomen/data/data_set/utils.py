@@ -92,11 +92,10 @@ def adaptive_sampling(
             return np.concatenate([case_samples, control_samples])
 
         elif strategy == "balanced":
-            # k:1 balanced sampling (k controls per case)
-            if size is not None:
-                n_case = min(len(case_idxs), size // 2)
-            else:
-                n_case = len(case_idxs)
+            # k:1 balanced sampling (k controls per case); size caps total (cases + k controls/case)
+            if size is not None and len(case_idxs) > size // (1 + k):
+                case_idxs = rng.choice(case_idxs, size=size // (1 + k), replace=False)
+            n_case = len(case_idxs)
             n_control_desired = min(len(control_idxs), k * n_case)
 
             # Use all cases and sample controls

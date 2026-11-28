@@ -1,5 +1,8 @@
+import copy
 import logging
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import List, Tuple
@@ -9,7 +12,7 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import wandb
-from joblib import Parallel, delayed
+from joblib import Parallel, delayed, parallel_config
 from scipy import stats
 from sklearn.feature_selection import (
     RFE,
@@ -24,17 +27,89 @@ from sklearn.feature_selection import (
     r_regression,
 )
 from sklearn.linear_model import LinearRegression, LogisticRegression
+from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from tqdm import tqdm
 
 from ... import utils
 from ...data import DataBatch, DataSet, split
+from ...data.data_set import utils as data_utils
+from ...data.data_set.data_set import copy_train_stats
 from ..configs import GenoConfig, ModelConfig, TrainConfig
 from .geno_aggregator import GenoAggregator
-from .weak_geno_estimator import WeakGenoEstimator
+from .weak_geno_estimator import WeakGenoEstimator, interaction_worker
+
+
+class _DeferredRead:
+    """Defer reading evaluation DataBatches until feature selection has narrowed the variant set."""
+
+    def __init__(self, data_set: DataSet, sample_idxs: npt.NDArray | None):
+        self.data_set = data_set
+        self.sample_idxs = sample_idxs
+
+    def read(self, variant_idxs: npt.NDArray) -> DataBatch:
+        if self.sample_idxs is None:
+            return self.data_set[:, variant_idxs]
+        return self.data_set[self.sample_idxs, variant_idxs]
+
+
+def fold_averaged_kbest_mask(
+    X: npt.NDArray,
+    y: npt.NDArray,
+    score_func,
+    k: int,
+    n_folds: int,
+    seed: int = 0,
+    stratify: bool = False,
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.float64]]:
+    """Select top-k features ranked by mean univariate score across `n_folds` disjoint splits."""
+    k = min(int(k), X.shape[1])
+    if n_folds <= 1:
+        sel = SelectKBest(score_func=score_func, k=k).fit(X, y)
+        return sel.get_support(), np.nan_to_num(sel.scores_, nan=0.0)
+    splitter = (
+        StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+        if stratify
+        else KFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    )
+    scores = np.zeros(X.shape[1], dtype=np.float64)
+    for _, fold_idx in splitter.split(X, y):
+        s = score_func(X[fold_idx], y[fold_idx])
+        s = s[0] if isinstance(s, tuple) else s
+        scores += np.nan_to_num(s, nan=0.0)
+    scores /= n_folds
+    top = np.argsort(-scores, kind="stable")[:k]
+    mask = np.zeros(X.shape[1], dtype=bool)
+    mask[top] = True
+    return mask, scores
 
 
 class GenoEstimator:
+    TREE_MODEL_NAMES = ("lightgbm", "xgboost", "catboost")
+    DECOMPOSITION_COLS = [
+        "base_value",
+        "main_effects",
+        "interaction_effects",
+        "additive",
+        "nonadditive",
+        "raw_pred",
+    ]
+    ENSEMBLE_COLS = [
+        "linear_pred",
+        "w_linear",
+        "w_tree",
+        "ensemble_additive",
+        "ensemble_nonadditive",
+        "ensemble_raw",
+    ]
+    INTERACTION_SCORE_COLS = [
+        "interact_values",
+        "interact_values_abs",
+        "interact_values_rms",
+        "interact_values_abs_carrier",
+        "n_joint_carriers",
+    ]
+
     @classmethod
     def load(cls, path: str) -> "GenoEstimator":
         return joblib.load(path)
@@ -44,23 +119,23 @@ class GenoEstimator:
         self._logger = logging.getLogger(self.__class__.__name__)
         self.model: List[WeakGenoEstimator] | WeakGenoEstimator | None = None
         self.unresid_model: LogisticRegression | LinearRegression | None = None
-        self.annotation_df: pd.DataFrame = None
+        self.annotation_df: pd.DataFrame | None = None
         self.aggregator: GenoAggregator | None = None
         self.interactions: pd.DataFrame | None = None
+        self.decomposition: pd.DataFrame | None = None
+        self.decomposition_summary: pd.DataFrame | None = None
+        self.member_interactions: pd.DataFrame | None = None
+        self.member_variants: pd.DataFrame | None = None
+        self.fold_assignment: pd.DataFrame | None = None
+        self.clump_stats: dict = {}
 
     def _init_model(self, weak_estimators: List[WeakGenoEstimator]) -> None:
-        # aggregate annotation_dfs
         concatenated_annotation_df = pd.concat(
             [estimator.annotation_df.copy() for estimator in weak_estimators],
             ignore_index=False,
         )
-        self.annotation_df = (
-            concatenated_annotation_df.groupby(level=0)  # group of "variant_idx"
-            .first()
-            .sort_index()
-        )
+        self.annotation_df = concatenated_annotation_df.groupby(level=0).first().sort_index()
 
-        # aggregate shap values if present
         has_shaps = all(
             "shap_values" in estimator.annotation_df.columns for estimator in weak_estimators
         )
@@ -70,7 +145,6 @@ class GenoEstimator:
             )
 
             def _abs_shap_source_df(estimators_with_global_idx):
-                # Per-estimator mean(|shap|), keyed by global estimator_idx.
                 if has_abs_col:
                     dfs = [
                         pd.DataFrame(
@@ -96,11 +170,6 @@ class GenoEstimator:
                 return pd.concat(dfs, ignore_index=False)
 
             def _aggregate_abs_shap(estimators_with_global_idx, filter_mask=None):
-                # Combine per-estimator mean(|shap|) with the same calibrated aggregator
-                # (NaN-aware mean / aggregation weights / filter_mask) used for the signed
-                # shap_values below, instead of a raw sum across estimators -- a raw sum
-                # would scale with how many estimators happened to include a variant
-                # (which differs between e.g. linear and nonlinear weak-estimator counts).
                 abs_df = _abs_shap_source_df(estimators_with_global_idx)
                 return (
                     abs_df.set_index("variant_idx", drop=True)
@@ -117,18 +186,16 @@ class GenoEstimator:
                     .sort_index()
                 )
 
-            # aggregate global shap
-            shap_dfs = []
-            for i, estimator in enumerate(weak_estimators):
-                est_shap_df = pd.DataFrame(
+            shap_dfs = [
+                pd.DataFrame(
                     {
                         "variant_idx": estimator.variant_idxs,
                         "shap_values": estimator.annotation_df["shap_values"].values,
                         "estimator_idx": i,
                     }
                 )
-                shap_dfs.append(est_shap_df)
-
+                for i, estimator in enumerate(weak_estimators)
+            ]
             concat_shap_df = pd.concat(shap_dfs, ignore_index=False)
             agg_shap_df = (
                 concat_shap_df.set_index("variant_idx", drop=True)
@@ -138,7 +205,7 @@ class GenoEstimator:
                         group=grp,
                         columns=["shap_values"],
                         n_estimators=len(weak_estimators),
-                        aggregate_coeffs=True,  # do not add offset for stacking
+                        aggregate_coeffs=True,
                     )
                 )
                 .sort_index()
@@ -153,7 +220,6 @@ class GenoEstimator:
                 agg_shap_df[["shap_values"]], how="left"
             ).join(abs_agg_shap_df[["shap_values_abs"]], how="left")
 
-            # for ensemble models, also save per-model-type shap values
             if self.cfg.is_ensemble:
                 linear_estimators = [
                     (i, est)
@@ -171,21 +237,17 @@ class GenoEstimator:
                 ]:
                     if not group_estimators:
                         continue
-                    group_shap_dfs = []
-                    for global_i, estimator in group_estimators:
-                        group_shap_dfs.append(
-                            pd.DataFrame(
-                                {
-                                    "variant_idx": estimator.variant_idxs,
-                                    "shap_values": estimator.annotation_df["shap_values"].values,
-                                    "estimator_idx": global_i,
-                                }
-                            )
+                    group_shap_dfs = [
+                        pd.DataFrame(
+                            {
+                                "variant_idx": estimator.variant_idxs,
+                                "shap_values": estimator.annotation_df["shap_values"].values,
+                                "estimator_idx": global_i,
+                            }
                         )
+                        for global_i, estimator in group_estimators
+                    ]
                     group_concat_shap_df = pd.concat(group_shap_dfs, ignore_index=False)
-                    # Build a global-length type mask and AND with the global filter_mask
-                    # so that estimators of the wrong type and filtered-out estimators are
-                    # both excluded from the per-type SHAP average.
                     type_mask = np.zeros(len(weak_estimators), dtype=bool)
                     for global_i, _ in group_estimators:
                         type_mask[global_i] = True
@@ -219,10 +281,9 @@ class GenoEstimator:
                         how="left",
                     ).join(group_abs_agg_shap_df, how="left")
 
-        # aggregate models (if possible)
         if (self.cfg.model_config.model_type == "linear") and (not self.cfg.is_ensemble):
             model = [self.fold_linear_estimators(weak_estimators)]
-            self.aggregator.reset()  # reset aggregator since folded into model
+            self.aggregator.reset()
         else:
             model = weak_estimators
         self.model = model
@@ -230,16 +291,6 @@ class GenoEstimator:
     def fold_linear_estimators(
         self, linear_estimators: List[WeakGenoEstimator]
     ) -> WeakGenoEstimator:
-        """Fold a list of linear weak estimators (e.g. bagged linear_l1 sub-models,
-        each fit on its own variant/sample subsample) into a single WeakGenoEstimator
-        with one aggregated coef_/intercept_, using this geno model's aggregator
-        (mean / loss-weighted / stacking / etc., respecting its filter_strat).
-
-        Each estimator's coefficients are placed in the global variant-index space
-        before aggregation, so the folded model predicts using the union of
-        variants the input estimators collectively used — no refitting, no
-        variant subset selection.
-        """
         has_scaler = [estimator.scaler is not None for estimator in linear_estimators]
         if not all(has_scaler) and not all(not x for x in has_scaler):
             raise ValueError(
@@ -247,43 +298,31 @@ class GenoEstimator:
             )
         standardization = any(has_scaler)
 
-        # Aggregate estimator information
         estimator_dfs = []
         estimator_intercepts = []
         for i, estimator in enumerate(linear_estimators):
-            if getattr(estimator, "_use_sklearn_offset", False):
-                # offset appended as last column — exclude it from geno betas
-                beta = estimator.model.coef_.reshape(-1)[:-1]
-                beta0 = float(np.atleast_1d(estimator.model.intercept_)[0])
-            else:
-                beta = estimator.model.coef_
-                if hasattr(beta, "values"):
-                    # sklearn/pandas access pattern
-                    beta = beta.values.reshape(-1)
-                else:
-                    # numpy array
-                    beta = beta.reshape(-1)
-
-                beta0 = (
-                    estimator.model.intercept_.item()
-                    if np.ndim(estimator.model.intercept_)
-                    else float(estimator.model.intercept_)
-                )
-            if standardization:  # adjust for 'raw space'
+            beta = estimator.model.coef_
+            beta = beta.values.reshape(-1) if hasattr(beta, "values") else beta.reshape(-1)
+            beta0 = (
+                estimator.model.intercept_.item()
+                if np.ndim(estimator.model.intercept_)
+                else float(estimator.model.intercept_)
+            )
+            if standardization:
                 beta = beta * estimator.scaler.scale_
                 beta0 = beta0 * estimator.scaler.scale_ + estimator.scaler.mean_
 
-            df_estimator = pd.DataFrame(
-                {
-                    "variant_idx": estimator.variant_idxs,
-                    "coefficient": beta,
-                    "estimator_idx": i,
-                }
+            estimator_dfs.append(
+                pd.DataFrame(
+                    {
+                        "variant_idx": estimator.variant_idxs,
+                        "coefficient": beta,
+                        "estimator_idx": i,
+                    }
+                )
             )
             estimator_intercepts.append(beta0)
-            estimator_dfs.append(df_estimator)
 
-        # Aggregate estimators
         combined_df = pd.concat(estimator_dfs, ignore_index=False)
         estimator_df = (
             combined_df.set_index("variant_idx", drop=True)
@@ -293,14 +332,13 @@ class GenoEstimator:
                     group=grp,
                     columns=["coefficient"],
                     n_estimators=len(linear_estimators),
-                    aggregate_coeffs=True,  # do not add offset for stacking
+                    aggregate_coeffs=True,
                 )
             )
             .sort_index()
         )
         estimator_intercept = self.aggregator(estimator_intercepts).item()
 
-        # Initialize model parameters
         if self.cfg.model_config.classification:
             coef = estimator_df["coefficient"].values.reshape(1, -1)
             intercept = np.array([estimator_intercept])
@@ -316,47 +354,169 @@ class GenoEstimator:
             "classes_": classes,
             "n_features_in_": estimator_df.shape[0],
         }
-
-        # Create a single weak meta model with the aggregated parameters
         folded = WeakGenoEstimator(linear_estimators[0].cfg, model_init_params=model_init_params)
         folded.annotation_df = self.annotation_df.loc[estimator_df.index]
         folded.scaler = None
         return folded
 
     def save_annotation_file(self, annotation_dir: Path | str):
-        # save geno annotation file if needed
-        annotation_file_path = Path(annotation_dir, "annotation_df.parquet")
+        annotation_dir = Path(annotation_dir)
+        annotation_dir.mkdir(parents=True, exist_ok=True)
+        annotation_file_path = annotation_dir / "annotation_df.parquet"
         self._logger.info(f"Saving annotation file to {annotation_file_path}...")
-        columns_to_drop = (
-            ["cm", "MAF", "rsID"] + ["block_id"]
-            if "block_id" in self.annotation_df
-            else [] + ["sampling_prior"] if "sampling_prior" in self.annotation_df else []
-        )
-        df_to_save = self.annotation_df.drop(columns=columns_to_drop)
+        drop_cols = [
+            c for c in ("cm", "rsID", "block_id", "sampling_prior") if c in self.annotation_df
+        ]
+        df_to_save = self.annotation_df.drop(columns=drop_cols)
 
-        if self.cfg.model_config.model_type == "linear":
+        if self.cfg.model_config.model_type == "linear" and not self.cfg.is_ensemble:
             coef = self.model[0].model.coef_
             if hasattr(coef, "_owner"):
-                # cuml access pattern
                 coef = coef._owner.get()
             elif hasattr(coef, "values"):
-                # sklearn/pandas access pattern
                 coef = coef.values.reshape(-1)
             else:
-                # numpy array
                 coef = coef.reshape(-1)
             df_to_save["effect_weight"] = coef
             df_to_save["effect_type"] = "additive"
-        else:
-            self._logger.warning(
-                "Coefficients cannot be aggregated for non-linear weak estimators. Columns 'effect_weight' and 'effect_type' will be empty."
-            )
 
         df_to_save.to_parquet(annotation_file_path)
         if self.interactions is not None:
-            interactions_file_path = Path(annotation_dir, "interactions.parquet")
-            self._logger.info(f"Saving interactions file to {interactions_file_path}...")
-            self.interactions.to_parquet(interactions_file_path)
+            self.interactions.to_parquet(annotation_dir / "interactions.parquet")
+        if self.member_interactions is not None:
+            self.member_interactions.to_parquet(annotation_dir / "member_interactions.parquet")
+        if self.member_variants is not None:
+            self.member_variants.to_parquet(annotation_dir / "member_variants.parquet")
+        if self.decomposition is not None:
+            self.decomposition.to_parquet(annotation_dir / "decomposition.parquet")
+        if self.decomposition_summary is not None:
+            self.decomposition_summary.to_parquet(annotation_dir / "decomposition_summary.parquet")
+        if self.fold_assignment is not None:
+            self.fold_assignment.to_parquet(annotation_dir / "fold_assignment.parquet")
+
+    def _precompute_marginal_stats(self, train_data: DataSet, chunk_size: int = 5_000) -> pd.Series:
+        """Compute marginal `|corr(g, y)|` and `-ln(p)` (`neglogp`) once across `train_data`."""
+        cached = getattr(self, "_marginal_corr", None)
+        if cached is not None:
+            return cached
+
+        ann = train_data.genotype.annotation_df
+        rows = np.asarray(train_data.phenotype.sample_idxs, dtype=np.uint32)
+        y = np.asarray(train_data.get_labels(use_resids=self.cfg.use_resids), dtype=np.float64)
+        yc = y - y.mean()
+        y_norm = float(np.sqrt((yc * yc).sum()))
+        n = len(y)
+        df_resid = max(n - 2, 1)
+
+        v_idxs = ann.index.to_numpy(dtype=np.uint32)
+        abs_r = np.zeros(len(v_idxs), dtype=np.float64)
+        for s0 in range(0, len(v_idxs), chunk_size):
+            X, _ = train_data.genotype[rows, v_idxs[s0 : s0 + chunk_size]]
+            X = X.astype(np.float32)
+            miss = X == -127
+            if miss.any():
+                cnt = np.maximum((~miss).sum(axis=0), 1).astype(np.float32)
+                X[miss] = 0.0
+                mu = X.sum(axis=0) / cnt
+                Xc = X - mu
+                Xc[miss] = 0.0
+            else:
+                Xc = X - X.mean(axis=0, keepdims=True)
+            num = yc.astype(np.float32) @ Xc
+            den = np.sqrt((Xc * Xc).sum(axis=0)) * y_norm
+            abs_r[s0 : s0 + chunk_size] = np.clip(
+                np.abs(np.where(den > 0, num / np.maximum(den, 1e-12), 0.0)), 0.0, 1.0 - 1e-12
+            )
+
+        r2 = abs_r * abs_r
+        f_stat = df_resid * r2 / np.maximum(1.0 - r2, 1e-15)
+        neglogp = -stats.f.logsf(f_stat, 1, df_resid)
+        neglogp = np.nan_to_num(neglogp, nan=0.0, posinf=700.0, neginf=0.0)
+        ann["neglogp"] = neglogp
+        self._marginal_corr = pd.Series(abs_r, index=ann.index)
+        return self._marginal_corr
+
+    def _shared_fold_ids(self, train_data: DataSet, n_folds: int) -> pd.Series:
+        cached = getattr(self, "_fold_ids", None)
+        if cached is not None:
+            return cached
+        idx = np.asarray(train_data.phenotype.sample_idxs)
+        y = np.asarray(train_data.phenotype.y)
+        strata = (
+            (y == 1).astype(int) if train_data.cfg.classification else np.zeros(len(idx), dtype=int)
+        )
+        rng = np.random.default_rng(self.train_cfg.seed + 7919)
+        folds = np.empty(len(idx), dtype=np.int16)
+        for s_ in np.unique(strata):
+            members = np.flatnonzero(strata == s_)
+            folds[rng.permutation(members)] = np.arange(len(members)) % n_folds
+        self._fold_ids = pd.Series(folds, index=idx, name="fold")
+        return self._fold_ids
+
+    def _clump_selection(
+        self,
+        train_data: DataSet,
+        group: int,
+        variant_idxs: npt.NDArray,
+        order: npt.NDArray,
+        k: int,
+        r2_thr: float,
+    ) -> npt.NDArray:
+        """Greedy LD clumping in decreasing association order (`order`) using `train_data.ld_table`."""
+        ptr, dst, _ = train_data.ld_table.neighbors(variant_idxs, r2_thr)
+        n = len(variant_idxs)
+        removed = np.zeros(n, dtype=bool)
+        kept = []
+        skipped = 0
+        for t in order:
+            if removed[t]:
+                skipped += 1
+                continue
+            kept.append(int(t))
+            if len(kept) == k:
+                break
+            removed[dst[ptr[t] : ptr[t + 1]]] = True
+        kept_arr = np.asarray(kept, dtype=np.int64)
+        dropped_top_k = int(len(np.setdiff1d(order[:k], kept_arr)))
+        stats_dict = {
+            "n_candidates": int(n),
+            "k": int(k),
+            "n_kept": int(len(kept_arr)),
+            "n_skipped_ld": int(skipped),
+            "n_dropped_from_top_k": dropped_top_k,
+            "n_ld_pairs": int(len(dst) // 2),
+            "r2": float(r2_thr),
+        }
+        if not hasattr(self, "clump_stats"):
+            self.clump_stats = {}
+        self.clump_stats[str(group)] = stats_dict
+        self._logger.info(f"[clump] estimator {group}: {stats_dict}")
+        return np.sort(variant_idxs[kept_arr])
+
+    def _group_features(
+        self, train_data: DataSet, group: int, variant_idxs: npt.NDArray
+    ) -> npt.NDArray:
+        """Select (and optionally LD-clump) the shared feature set for all K folds of `group`."""
+        cache = getattr(self, "_group_feature_cache", None)
+        if cache is not None and cache[0] == group:
+            return cache[1]
+        fs = self.cfg.preprocessing_config.feature_selection
+        k = min(int(fs.k), len(variant_idxs)) if fs.method == "k_best" else len(variant_idxs)
+        corr_ser = self._precompute_marginal_stats(train_data)
+        score = corr_ser.reindex(variant_idxs).fillna(0.0).to_numpy()
+        order = np.argsort(-score, kind="stable")
+        clump_r2 = getattr(self.cfg, "clump_r2", None)
+        if clump_r2:
+            keep = self._clump_selection(train_data, group, variant_idxs, order, k, float(clump_r2))
+        else:
+            keep = np.sort(variant_idxs[order[:k]])
+        self._group_feature_cache = (group, keep)
+        return keep
+
+    def _filter_group_size(self) -> int:
+        g = self.train_cfg.batch_size if self.cfg.is_ensemble else 1
+        k = int(getattr(self.cfg, "sample_folds", 0) or 0)
+        return g * k if k > 1 else g
 
     def _sample_batches(
         self,
@@ -365,37 +525,156 @@ class GenoEstimator:
         val_data: DataSet | None,
         background_sample_idxs: npt.NDArray | None,
         batch_idx: int,
-    ) -> Tuple[List[DataBatch], List[DataBatch], List[DataBatch], List[DataBatch | None]]:
+        test_data: DataSet | None = None,
+    ):
         n_batches = self.train_cfg.batch_size if not self.cfg.is_ensemble else 1
+        defer = os.environ.get("GENOMEN_DEFER_EVAL_READS", "1") == "1"
+        n_folds = int(getattr(self.cfg, "sample_folds", 0) or 0)
 
-        train_batches, agg_batches, val_batches, background_batches = [], [], [], []
+        train_batches, agg_batches, val_batches, background_batches, test_batches = (
+            [],
+            [],
+            [],
+            [],
+            [],
+        )
         for i in range(n_batches):
             model_idx = (
                 batch_idx if self.cfg.is_ensemble else batch_idx * self.train_cfg.batch_size + i
             )
             batch_seed = self.train_cfg.seed + model_idx
 
-            sample_idxs, variant_idxs = train_data.sample_batch_idxs(
-                batch_idx=model_idx, seed=batch_seed
-            )
+            if n_folds > 1:
+                group, fold = divmod(model_idx, n_folds)
+                sample_idxs, variant_idxs = train_data.sample_batch_idxs(
+                    batch_idx=group, seed=self.train_cfg.seed + group
+                )
+                rng = np.random.default_rng(self.train_cfg.seed + 10_007 * (group + 1))
+                cv = getattr(self.cfg, "fold_mode", "cv") == "cv"
+
+                def _fold_rows(n: int) -> np.ndarray:
+                    chunks = np.array_split(rng.permutation(n), n_folds)
+                    return (
+                        np.concatenate([c for k, c in enumerate(chunks) if k != fold])
+                        if cv
+                        else chunks[fold]
+                    )
+
+                shared_feat = getattr(self.cfg, "fold_shared_features", True) and (
+                    self.cfg.preprocessing_config.feature_selection.method == "k_best"
+                    or bool(getattr(self.cfg, "clump_r2", None))
+                )
+                if shared_feat:
+                    variant_idxs = self._group_features(train_data, group, np.asarray(variant_idxs))
+
+                ss = (
+                    train_data.cfg.sample_sampling
+                    if getattr(self.cfg, "fold_resample_controls", False)
+                    else None
+                )
+                if getattr(self.cfg, "fold_shared_partition", True):
+                    fold_of = self._shared_fold_ids(train_data, n_folds)
+                    in_fit = (lambda f: f != fold) if cv else (lambda f: f == fold)
+                    if ss is not None:
+                        if not (train_data.cfg.classification and ss.strat == "balanced"):
+                            raise ValueError(
+                                "fold_resample_controls requires balanced case/control sampling"
+                            )
+                        y_ser = pd.Series(
+                            np.asarray(train_data.phenotype.y),
+                            index=np.asarray(train_data.phenotype.sample_idxs),
+                        )
+                        grp = np.asarray(sample_idxs)
+                        cases = grp[y_ser.reindex(grp).to_numpy() == 1]
+                        cases = cases[in_fit(fold_of.reindex(cases).to_numpy())]
+                        controls = np.asarray(y_ser.index[y_ser.to_numpy() == 0])
+                        eligible = controls[in_fit(fold_of.reindex(controls).to_numpy())]
+                        rng_c = np.random.default_rng(
+                            self.train_cfg.seed + 7_919 * (group + 1) + 104_729 * (fold + 1)
+                        )
+                        n_ctrl = min(len(eligible), int(ss.k) * len(cases))
+                        sample_idxs = np.sort(
+                            np.concatenate([cases, rng_c.choice(eligible, n_ctrl, replace=False)])
+                        ).astype(np.uint32)
+                    else:
+                        f = fold_of.reindex(np.asarray(sample_idxs)).to_numpy()
+                        sample_idxs = np.sort(np.asarray(sample_idxs)[in_fit(f)]).astype(np.uint32)
+                elif ss is not None and train_data.cfg.classification and ss.strat == "balanced":
+                    y_ser = pd.Series(
+                        np.asarray(train_data.phenotype.y),
+                        index=np.asarray(train_data.phenotype.sample_idxs),
+                    )
+                    grp = np.asarray(sample_idxs)
+                    cases = grp[y_ser.reindex(grp).to_numpy() == 1]
+                    cases = cases[_fold_rows(len(cases))]
+                    controls = np.asarray(y_ser.index[y_ser.to_numpy() == 0])
+                    chunk = np.array_split(controls[rng.permutation(len(controls))], n_folds)[fold]
+                    n_ctrl = min(len(chunk), int(ss.k) * len(cases))
+                    sample_idxs = np.sort(np.concatenate([cases, chunk[:n_ctrl]])).astype(np.uint32)
+                else:
+                    sample_idxs = np.sort(
+                        np.asarray(sample_idxs)[_fold_rows(len(sample_idxs))]
+                    ).astype(np.uint32)
+
+                if getattr(self.cfg, "fold_shared_partition", True):
+                    self._trained_sample_idxs = np.union1d(
+                        getattr(self, "_trained_sample_idxs", np.array([], dtype=np.uint32)),
+                        np.asarray(sample_idxs),
+                    )
+            else:
+                sample_idxs, variant_idxs = train_data.sample_batch_idxs(
+                    batch_idx=model_idx, seed=batch_seed
+                )
+                if getattr(self.cfg, "clump_r2", None) and (
+                    self.cfg.preprocessing_config.feature_selection.method in ("none", "k_best")
+                ):
+                    variant_idxs = self._group_features(
+                        train_data, model_idx, np.asarray(variant_idxs)
+                    )
 
             train_batch = train_data[sample_idxs, variant_idxs]
             train_batches.append(train_batch)
 
-            agg_batch = agg_data and agg_data[:, variant_idxs]
+            def _extract():
+                return (
+                    agg_data and agg_data[:, variant_idxs],
+                    val_data and val_data[:, variant_idxs],
+                    (
+                        train_data[background_sample_idxs, variant_idxs]
+                        if background_sample_idxs is not None
+                        else None
+                    ),
+                    test_data and test_data[:, variant_idxs],
+                )
+
+            if n_folds > 1 and getattr(self.cfg, "parallel_folds", False):
+                cache = getattr(self, "_fold_group_cache", None)
+                if cache is None or cache[0] != group:
+                    cache = (group, _extract())
+                    self._fold_group_cache = cache
+                agg_batch, val_batch, background_batch, test_batch = (
+                    b if b is None else copy.copy(b) for b in cache[1]
+                )
+            elif defer:
+                agg_batch, val_batch, background_batch, test_batch = (
+                    _DeferredRead(agg_data, None) if agg_data else None,
+                    _DeferredRead(val_data, None) if val_data else None,
+                    (
+                        _DeferredRead(train_data, background_sample_idxs)
+                        if background_sample_idxs is not None
+                        else None
+                    ),
+                    _DeferredRead(test_data, None) if test_data else None,
+                )
+            else:
+                agg_batch, val_batch, background_batch, test_batch = _extract()
+
             agg_batches.append(agg_batch)
-
-            val_batch = val_data and val_data[:, variant_idxs]
             val_batches.append(val_batch)
-
-            background_batch = (
-                train_data[background_sample_idxs, variant_idxs]
-                if background_sample_idxs is not None
-                else None
-            )
             background_batches.append(background_batch)
+            test_batches.append(test_batch)
 
-        return train_batches, agg_batches, val_batches, background_batches
+        return train_batches, agg_batches, val_batches, background_batches, test_batches
 
     def _preprocess_batch(
         self,
@@ -404,15 +683,15 @@ class GenoEstimator:
         val_batch: DataBatch | None,
         background_batch: DataBatch | None,
         batch_idx: int,
-    ) -> Tuple[DataBatch, DataBatch | None, DataBatch | None, DataBatch | None]:
+        test_batch: DataBatch | None = None,
+        skip_feature_selection: bool = False,
+    ):
         batch_seed = self.train_cfg.seed + batch_idx
         y_train = train_batch.get_labels(use_resids=self.cfg.use_resids)
-        sample_mask = np.ones(len(y_train), dtype=bool)
 
         if self.cfg.preprocessing_config.z_score_thresh > 0.0:
             z_scores = np.abs(stats.zscore(y_train))
             sample_mask = np.where(z_scores < self.cfg.preprocessing_config.z_score_thresh)[0]
-
             train_batch.X = train_batch.X[sample_mask]
             train_batch.pheno_annotation = train_batch.pheno_annotation.iloc[sample_mask]
             train_batch.y = train_batch.y[sample_mask]
@@ -423,17 +702,17 @@ class GenoEstimator:
 
         if self.cfg.preprocessing_config.standard_labels:
             scaler = StandardScaler()
-            y = y_train.reshape(-1, 1)
-            scaler.fit(y)
+            scaler.fit(y_train.reshape(-1, 1))
             train_batch.scaler = scaler
 
-        # Feature selection
         feature_mask = None
-        if self.cfg.preprocessing_config.feature_selection.method != "none":
+        if (
+            not skip_feature_selection
+            and self.cfg.preprocessing_config.feature_selection.method != "none"
+        ):
             fs_config = self.cfg.preprocessing_config.feature_selection
             X_train = train_batch.X.astype(np.float32, copy=False)
 
-            # Choose score function based on config and task type
             if fs_config.score_func == "f_classif":
                 score_func = f_classif
             elif fs_config.score_func == "f_regression":
@@ -443,25 +722,34 @@ class GenoEstimator:
             elif fs_config.score_func == "chi2":
                 score_func = chi2
             else:
-                # Auto-select based on task type
                 score_func = f_classif if self.cfg.model_config.classification else f_regression
 
             if fs_config.method == "k_best":
-                k = min(fs_config.k, X_train.shape[1])  # Ensure k doesn't exceed number of features
-                selector = SelectKBest(score_func=score_func, k=k)
-                X_train_selected = selector.fit_transform(X_train, y_train)
-                feature_mask = selector.get_support()
-
+                k = min(fs_config.k, X_train.shape[1])
+                n_cv_folds = int(getattr(self.train_cfg, "n_cv_folds", 0) or 0)
+                if n_cv_folds > 1:
+                    feature_mask, _ = fold_averaged_kbest_mask(
+                        X_train,
+                        y_train,
+                        score_func,
+                        k,
+                        n_cv_folds,
+                        seed=batch_seed,
+                        stratify=bool(self.cfg.model_config.classification),
+                    )
+                    X_train_selected = X_train[:, feature_mask]
+                else:
+                    selector = SelectKBest(score_func=score_func, k=k)
+                    X_train_selected = selector.fit_transform(X_train, y_train)
+                    feature_mask = selector.get_support()
             elif fs_config.method == "percentile":
                 selector = SelectPercentile(score_func=score_func, percentile=fs_config.percentile)
                 X_train_selected = selector.fit_transform(X_train, y_train)
                 feature_mask = selector.get_support()
-
             elif fs_config.method == "variance_threshold":
                 selector = VarianceThreshold(threshold=fs_config.variance_threshold)
                 X_train_selected = selector.fit_transform(X_train)
                 feature_mask = selector.get_support()
-
             elif fs_config.method == "mutual_info":
                 if self.cfg.model_config.classification:
                     mi_scores = mutual_info_classif(X_train, y_train, random_state=batch_seed)
@@ -473,80 +761,276 @@ class GenoEstimator:
                         discrete_features=True,
                         random_state=batch_seed,
                     )
-
                 k = min(fs_config.k, X_train.shape[1])
                 feature_indices = np.argsort(mi_scores)[-k:]
                 feature_mask = np.zeros(X_train.shape[1], dtype=bool)
                 feature_mask[feature_indices] = True
                 X_train_selected = X_train[:, feature_mask]
-
             elif fs_config.method == "rfe":
-                # Use a simple estimator for RFE
-                if self.cfg.model_config.classification:
-                    from sklearn.linear_model import LogisticRegression
-
-                    estimator = LogisticRegression(random_state=batch_seed, max_iter=100)
-                else:
-                    from sklearn.linear_model import LinearRegression
-
-                    estimator = LinearRegression()
-
+                estimator = (
+                    LogisticRegression(random_state=batch_seed, max_iter=100)
+                    if self.cfg.model_config.classification
+                    else LinearRegression()
+                )
                 k = min(fs_config.k, X_train.shape[1])
                 selector = RFE(estimator=estimator, n_features_to_select=k)
                 X_train_selected = selector.fit_transform(X_train, y_train)
                 feature_mask = selector.get_support()
 
-            # Update the training batch with selected features
             train_batch.X = X_train_selected
             train_batch.geno_annotation = train_batch.geno_annotation.iloc[feature_mask]
 
-            # Update the aggregation, validation, background, and test data with selected features
             if feature_mask is not None:
-                if agg_batch is not None:
-                    agg_batch.X = agg_batch.X[:, feature_mask]
-                    agg_batch.geno_annotation = agg_batch.geno_annotation.iloc[feature_mask]
-                if val_batch is not None:
-                    val_batch.X = val_batch.X[:, feature_mask]
-                    val_batch.geno_annotation = val_batch.geno_annotation.iloc[feature_mask]
-                if background_batch is not None:
-                    background_batch.X = background_batch.X[:, feature_mask]
-                    background_batch.geno_annotation = background_batch.geno_annotation.iloc[
-                        feature_mask
-                    ]
+                for b in (agg_batch, val_batch, background_batch, test_batch):
+                    if b is not None:
+                        b.X = b.X[:, feature_mask]
+                        b.geno_annotation = b.geno_annotation.iloc[feature_mask]
 
-        return train_batch, agg_batch, val_batch, background_batch
+        return train_batch, agg_batch, val_batch, background_batch, test_batch
 
-    def _get_model_cfgs(self) -> List[ModelConfig]:
+    def _get_model_cfgs(self, n_jobs_override: int | None = None) -> List[ModelConfig]:
         if self.cfg.is_ensemble:
             model_names = self.cfg.model_config.ensemble_estimator_names
             hyperparams = [
                 self.cfg.model_config.hyperparameters.get(model_name, {})
                 for model_name in model_names
             ]
+            # Ensemble members in _run_round fit sequentially, so each member can use all threads
+            default_jobs = self.train_cfg.n_jobs
         else:
             model_names = [self.cfg.model_config.model_name] * self.train_cfg.batch_size
             hyperparams = [self.cfg.model_config.hyperparameters] * self.train_cfg.batch_size
+            default_jobs = max(self.train_cfg.n_jobs // max(self.train_cfg.batch_size, 1), 1)
 
+        n_jobs = n_jobs_override if n_jobs_override is not None else default_jobs
         model_cfgs = []
         based_model_cfg = self.cfg.model_config
         for name, params in zip(model_names, hyperparams):
             batch_model_cfg = replace(
                 based_model_cfg,
                 model_name=name,
-                hyperparameters=params,
-                n_jobs=self.train_cfg.n_jobs,
+                hyperparameters=dict(params or {}),
+                n_jobs=n_jobs,
             )
             batch_model_cfg._initialize_from_catalog(overwrite=True)
-            # In residualization mode, only LGBM with use_offset trains on original labels
-            # and therefore retains the classification flag.  All other estimators train on
-            # continuous residuals and must be treated as regression.
-            if self.cfg.use_resids and not (
-                batch_model_cfg.use_offset and batch_model_cfg.model_name == "lightgbm"
-            ):
+            supports_offset = batch_model_cfg.use_offset and name in (
+                "lightgbm",
+                "catboost",
+                "xgboost",
+            )
+            if self.cfg.use_resids and not supports_offset:
                 batch_model_cfg.classification = False
             model_cfgs.append(batch_model_cfg)
 
         return model_cfgs
+
+    def _prepare_round(
+        self,
+        batch_idx: int,
+        train_data: DataSet,
+        agg_data: DataSet | None,
+        val_data: DataSet | None,
+        background_sample_idxs: npt.NDArray | None,
+        test_data: DataSet | None,
+        sampled: tuple | None = None,
+    ) -> tuple:
+        if sampled is None:
+            sampled = self._sample_batches(
+                train_data, agg_data, val_data, background_sample_idxs, batch_idx, test_data
+            )
+        train_batches, agg_batches, val_batches, background_batches, test_batches = sampled
+        evals = (agg_batches, val_batches, background_batches, test_batches)
+        deferred = [[b if isinstance(b, _DeferredRead) else None for b in bs] for bs in evals]
+        agg_batches, val_batches, background_batches, test_batches = (
+            [None if isinstance(b, _DeferredRead) else b for b in bs] for bs in evals
+        )
+
+        n_folds = int(getattr(self.cfg, "sample_folds", 0) or 0)
+        already_selected = (
+            n_folds > 1
+            and getattr(self.cfg, "fold_shared_features", True)
+            and (
+                self.cfg.preprocessing_config.feature_selection.method == "k_best"
+                or bool(getattr(self.cfg, "clump_r2", None))
+            )
+        ) or (
+            n_folds <= 1
+            and bool(getattr(self.cfg, "clump_r2", None))
+            and self.cfg.preprocessing_config.feature_selection.method in ("none", "k_best")
+        )
+
+        if self.cfg.preprocessing_needed:
+            if self.train_cfg.batch_size > 1 and not self.cfg.is_ensemble:
+                results = Parallel(n_jobs=self.train_cfg.batch_size, backend="threading")(
+                    delayed(self._preprocess_batch)(
+                        train_batches[i],
+                        agg_batches[i],
+                        val_batches[i],
+                        background_batches[i],
+                        batch_idx * self.train_cfg.batch_size + i,
+                        test_batches[i],
+                        skip_feature_selection=already_selected,
+                    )
+                    for i in range(self.train_cfg.batch_size)
+                )
+                train_batches, agg_batches, val_batches, background_batches, test_batches = (
+                    list(x) for x in zip(*results)
+                )
+            else:
+                tb, ab, vb, bb, teb = self._preprocess_batch(
+                    train_batches[0],
+                    agg_batches[0],
+                    val_batches[0],
+                    background_batches[0],
+                    batch_idx,
+                    test_batches[0],
+                    skip_feature_selection=already_selected,
+                )
+                train_batches, agg_batches, val_batches, background_batches, test_batches = (
+                    [tb],
+                    [ab],
+                    [vb],
+                    [bb],
+                    [teb],
+                )
+
+        if any(d is not None for ds in deferred for d in ds):
+            agg_batches, val_batches, background_batches, test_batches = (
+                [
+                    d.read(train_batches[i].geno_annotation.index.values) if d is not None else b
+                    for i, (b, d) in enumerate(zip(bs, ds))
+                ]
+                for bs, ds in zip(
+                    (agg_batches, val_batches, background_batches, test_batches), deferred
+                )
+            )
+        return train_batches, agg_batches, val_batches, background_batches, test_batches
+
+    def _run_round(
+        self,
+        batch_idx: int,
+        train_data: DataSet,
+        agg_data: DataSet | None,
+        val_data: DataSet | None,
+        background_sample_idxs: npt.NDArray | None,
+        test_data: DataSet | None,
+        model_cfgs: List[ModelConfig],
+        sampled: tuple | None = None,
+    ) -> list:
+        if getattr(self.cfg, "member_seeds", True):
+            model_cfgs = [
+                replace(
+                    c,
+                    seed=int(self.train_cfg.seed) + 1000 * int(batch_idx) + i,
+                    hyperparameters=dict(c.hyperparameters or {}),
+                )
+                for i, c in enumerate(model_cfgs)
+            ]
+
+        prepared = self._prepare_round(
+            batch_idx, train_data, agg_data, val_data, background_sample_idxs, test_data, sampled
+        )
+        train_batches, agg_batches, val_batches, background_batches, test_batches = prepared
+
+        if self.train_cfg.batch_size == 1:
+            return [
+                GenoEstimator.fit_weak_estimator(
+                    train_batches[0],
+                    agg_batches[0],
+                    val_batches[0],
+                    train_data.cfg.classification,
+                    model_cfgs[0],
+                    self.train_cfg,
+                    False,
+                    self.cfg.use_resids,
+                    background_batches[0],
+                    test_batches[0],
+                )
+            ]
+        if self.cfg.is_ensemble:
+            return [
+                GenoEstimator.fit_weak_estimator(
+                    train_batches[0],
+                    agg_batches[0],
+                    val_batches[0],
+                    train_data.cfg.classification,
+                    model_cfgs[i],
+                    self.train_cfg,
+                    False,
+                    self.cfg.use_resids,
+                    background_batches[0],
+                    test_batches[0],
+                )
+                for i in range(self.train_cfg.batch_size)
+            ]
+        if self.train_cfg.backend == "gpu":
+            return [
+                GenoEstimator.fit_weak_estimator(
+                    train_batches[i],
+                    agg_batches[i],
+                    val_batches[i],
+                    train_data.cfg.classification,
+                    model_cfgs[i],
+                    self.train_cfg,
+                    False,
+                    self.cfg.use_resids,
+                    background_batches[i],
+                    test_batches[i],
+                )
+                for i in range(self.train_cfg.batch_size)
+            ]
+        return Parallel(n_jobs=self.train_cfg.batch_size, backend="threading")(
+            delayed(GenoEstimator.fit_weak_estimator)(
+                train_batches[i],
+                agg_batches[i],
+                val_batches[i],
+                train_data.cfg.classification,
+                model_cfgs[i],
+                self.train_cfg,
+                False,
+                self.cfg.use_resids,
+                background_batches[i],
+                test_batches[i],
+            )
+            for i in range(self.train_cfg.batch_size)
+        )
+
+    def _run_fold_group(
+        self,
+        batch_idx: int,
+        n_batches: int,
+        train_data: DataSet,
+        agg_data: DataSet | None,
+        val_data: DataSet | None,
+        background_sample_idxs: npt.NDArray | None,
+        test_data: DataSet | None,
+    ) -> dict:
+        n_folds = int(self.cfg.sample_folds)
+        rounds = list(range(batch_idx, min((batch_idx // n_folds + 1) * n_folds, n_batches)))
+        sampled = {
+            r: self._sample_batches(
+                train_data, agg_data, val_data, background_sample_idxs, r, test_data
+            )
+            for r in rounds
+        }
+        n_jobs = max(1, (self.train_cfg.n_jobs or 1) // len(rounds))
+        model_cfgs = self._get_model_cfgs(n_jobs_override=n_jobs)
+        with ThreadPoolExecutor(max_workers=len(rounds)) as ex:
+            futures = {
+                r: ex.submit(
+                    self._run_round,
+                    r,
+                    train_data,
+                    agg_data,
+                    val_data,
+                    background_sample_idxs,
+                    test_data,
+                    model_cfgs,
+                    sampled.pop(r),
+                )
+                for r in rounds
+            }
+            return {r: f.result() for r, f in futures.items()}
 
     @staticmethod
     def fit_weak_estimator(
@@ -556,11 +1040,11 @@ class GenoEstimator:
         classification: bool,
         model_config: ModelConfig,
         train_cfg: TrainConfig,
-        compute_interactions,
+        compute_interactions: bool,
         use_resids: bool,
         background_batch: DataBatch | None,
+        test_batch: DataBatch | None = None,
     ):
-        # fit weak estimator
         weak_estimator = WeakGenoEstimator(cfg=model_config)
         sample_weight = train_batch.get_sample_weights() if not use_resids else None
         weak_estimator.fit(
@@ -576,55 +1060,47 @@ class GenoEstimator:
         )
 
         if agg_batch is not None:
-            y_agg = agg_batch.get_labels()
             agg_preds = weak_estimator.predict(agg_batch)
             agg_score = utils.score(
-                y_agg,
-                agg_preds,  # no sigmoid bc prob space for cls
-                train_cfg.scorer,
-                classification,
+                agg_batch.get_labels(), agg_preds, train_cfg.scorer, classification
             )
         else:
-            agg_preds = None
-            agg_score = None
+            agg_preds, agg_score = None, None
 
         if val_batch is not None:
-            y_val = val_batch.get_labels()
-            weak_estimator_val_preds = weak_estimator.predict(val_batch)
-            weak_estimator_val_score = utils.score(
-                y_val,
-                weak_estimator_val_preds,  # no sigmoid bc prob space for cls
-                train_cfg.scorer,
-                classification,
+            val_preds = weak_estimator.predict(val_batch)
+            val_score = utils.score(
+                val_batch.get_labels(), val_preds, train_cfg.scorer, classification
             )
         else:
-            weak_estimator_val_preds = None
-            weak_estimator_val_score = None
+            val_preds, val_score = None, None
 
-        return (
-            weak_estimator,
-            agg_preds,
-            agg_score,
-            weak_estimator_val_preds,
-            weak_estimator_val_score,
-        )
+        if test_batch is not None:
+            test_preds = weak_estimator.predict(test_batch)
+            test_score = utils.score(
+                test_batch.get_labels(), test_preds, train_cfg.scorer, classification
+            )
+        else:
+            test_preds, test_score = None, None
+
+        return weak_estimator, agg_preds, agg_score, val_preds, val_score, test_preds, test_score
 
     def fit(
         self,
         train_data: DataSet,
-        val_data: DataSet,
+        val_data: DataSet | None,
         train_cfg: TrainConfig | None = None,
+        test_data: DataSet | None = None,
     ):
         train_override_args = {"classification": train_data.cfg.classification}
         if train_data.cfg.compute_shap:
             train_override_args["compute_shap"] = True
         self.train_cfg = train_cfg or utils.init_class(cls=TrainConfig, **train_override_args)
-        effective_batch_size = (
-            len(self.cfg.model_config.ensemble_estimator_names)
+        self.cfg.model_config.n_jobs = (
+            self.train_cfg.n_jobs
             if self.cfg.is_ensemble
-            else self.train_cfg.batch_size
+            else max(self.train_cfg.n_jobs // max(self.train_cfg.batch_size, 1), 1)
         )
-        self.cfg.model_config.n_jobs = max(self.train_cfg.n_jobs // effective_batch_size, 1)
 
         self.aggregator = GenoAggregator(
             self.cfg.model_config.classification,
@@ -632,176 +1108,115 @@ class GenoEstimator:
             self.train_cfg.scorer,
         )
 
-        # split train into fit and aggregation sets before scoring
         if self.cfg.aggregator_config.hold_out_neeeded:
-            print("Getting holdout")
             train_data, agg_data = split(train_data, seed=self.train_cfg.seed)
             train_data.setup()
             agg_labels = agg_data.get_labels(use_resids=self.cfg.use_resids)
             agg_sample_weight = agg_data.get_sampling_weight() if not self.cfg.use_resids else None
-
-            self._logger.info(
-                f"Propagating train annotation_df to eval sets (variants: {len(train_data.genotype.annotation_df)})"
-            )
-            if val_data is not None:
-                val_data.genotype.annotation_df = train_data.genotype.annotation_df.copy()
+            copy_train_stats(train_data, agg_data)
+            for ds in (val_data, test_data):
+                if ds is not None:
+                    copy_train_stats(train_data, ds)
         else:
             agg_data = None
             agg_labels = None
             agg_sample_weight = None
 
-        # init running variables
+        n_folds = int(getattr(self.cfg, "sample_folds", 0) or 0)
+        needs_marginal = (
+            (n_folds > 1 and getattr(self.cfg, "fold_shared_features", True))
+            or bool(getattr(self.cfg, "clump_r2", None))
+            or (self.cfg.compute_interactions and self.train_cfg.compute_shap)
+        )
+        if needs_marginal:
+            self._precompute_marginal_stats(train_data)
+
         weak_estimators: List[WeakGenoEstimator] = []
         aggregation_preds: List[npt.NDArray] = []
         weak_estimator_val_preds: List[npt.NDArray] = []
+        weak_estimator_test_preds: List[npt.NDArray] = []
         metrics = {
             "geno_aggregation_scores": [],
             "geno_strong_estimator_train": [],
             "geno_weak_estimator_val": [],
             "geno_strong_estimator_val": [],
+            "geno_weak_estimator_test": [],
+            "geno_strong_estimator_test": [],
         }
-        # init early stopping variables
+
         current_best_val = float("-inf")
         patience_counter = 0
         best_iter = 0
 
+        n_rounds = self.cfg.n_estimators * (n_folds if n_folds > 1 else 1)
         if self.cfg.is_ensemble:
-            n_batches = self.cfg.n_estimators
+            n_batches = n_rounds
             self.train_cfg.batch_size = len(self.cfg.model_config.ensemble_estimator_names)
         else:
-            n_batches = math.ceil(self.cfg.n_estimators / self.train_cfg.batch_size)
+            n_batches = math.ceil(n_rounds / self.train_cfg.batch_size)
 
         background_sample_idxs = (
-            train_data.get_background_sample_idxs(n_samples=500, seed=self.train_cfg.seed)
+            train_data.get_background_sample_idxs(
+                n_samples=self.cfg.n_shap_background, seed=self.train_cfg.seed
+            )
             if self.train_cfg.compute_shap
             else None
         )
 
+        self._fold_group_cache = None
+        self._fold_ids = None
+        self._trained_sample_idxs = np.array([], dtype=np.uint32)
+        self._group_feature_cache = None
+
+        parallel_folds = bool(
+            getattr(self.cfg, "parallel_folds", False) and self.cfg.is_ensemble and n_folds > 1
+        )
+        fold_results: dict = {}
+
         progress_bar = tqdm(range(n_batches))
         for batch_idx in progress_bar:
-            # sample batches
-            train_batches, agg_batches, val_batches, background_batches = self._sample_batches(
-                train_data, agg_data, val_data, background_sample_idxs, batch_idx
-            )
-
-            # preprocess batches if needed
-            if self.cfg.preprocessing_needed:
-                if self.train_cfg.batch_size > 1 and not self.cfg.is_ensemble:
-                    # Parallel preprocessing for multiple batches
-                    results = Parallel(
-                        n_jobs=self.train_cfg.batch_size,
-                        backend="threading",
-                    )(
-                        delayed(self._preprocess_batch)(
-                            train_batches[i],
-                            agg_batches[i],
-                            val_batches[i],
-                            background_batches[i],
-                            batch_idx * self.train_cfg.batch_size + i,
-                        )
-                        for i in range(self.train_cfg.batch_size)
-                    )
-                    train_batches, agg_batches, val_batches, background_batches = zip(*results)
-                    train_batches, agg_batches, val_batches, background_batches = (
-                        list(train_batches),
-                        list(agg_batches),
-                        list(val_batches),
-                        list(background_batches),
-                    )
-                else:
-                    # Sequential preprocessing (for ensemble or single batch)
-                    train_batch, agg_batch, val_batch, background_batch = self._preprocess_batch(
-                        train_batches[0],
-                        agg_batches[0],
-                        val_batches[0],
-                        background_batches[0],
+            if parallel_folds:
+                if batch_idx not in fold_results:
+                    fold_results = self._run_fold_group(
                         batch_idx,
+                        n_batches,
+                        train_data,
+                        agg_data,
+                        val_data,
+                        background_sample_idxs,
+                        test_data,
                     )
-                    train_batches, agg_batches, val_batches, background_batches = (
-                        [train_batch],
-                        [agg_batch],
-                        [val_batch],
-                        [background_batch],
-                    )
-
-            model_cfgs = self._get_model_cfgs()
-
-            if self.train_cfg.batch_size == 1:
-                results = [
-                    GenoEstimator.fit_weak_estimator(
-                        train_batches[0],
-                        agg_batches[0],
-                        val_batches[0],
-                        train_data.cfg.classification,
-                        model_cfgs[0],
-                        self.train_cfg,
-                        False,  # computed post-training in _compute_and_aggregate_interactions
-                        self.cfg.use_resids,
-                        background_batches[0],
-                    )
-                ]
-            elif self.cfg.is_ensemble:
-                results = [
-                    GenoEstimator.fit_weak_estimator(
-                        train_batches[0],
-                        agg_batches[0],
-                        val_batches[0],
-                        train_data.cfg.classification,
-                        model_cfgs[i],
-                        self.train_cfg,
-                        False,  # computed post-training in _compute_and_aggregate_interactions
-                        self.cfg.use_resids,
-                        background_batches[0],
-                    )
-                    for i in range(self.train_cfg.batch_size)
-                ]
-            elif self.train_cfg.backend == "gpu":  # fit one model at a time if using gpu
-                results = [
-                    GenoEstimator.fit_weak_estimator(
-                        train_batches[i],
-                        agg_batches[i],
-                        val_batches[i],
-                        train_data.cfg.classification,
-                        model_cfgs[i],
-                        self.train_cfg,
-                        False,  # computed post-training in _compute_and_aggregate_interactions
-                        self.cfg.use_resids,
-                        background_batches[i],
-                    )
-                    for i in range(self.train_cfg.batch_size)
-                ]
+                results = fold_results.pop(batch_idx)
             else:
-                results = Parallel(n_jobs=self.train_cfg.batch_size, backend="threading")(
-                    delayed(GenoEstimator.fit_weak_estimator)(
-                        train_batches[i],
-                        agg_batches[i],
-                        val_batches[i],
-                        train_data.cfg.classification,
-                        model_cfgs[i],
-                        self.train_cfg,
-                        False,  # computed post-training in _compute_and_aggregate_interactions
-                        self.cfg.use_resids,
-                        background_batches[i],
-                    )
-                    for i in range(self.train_cfg.batch_size)
+                results = self._run_round(
+                    batch_idx,
+                    train_data,
+                    agg_data,
+                    val_data,
+                    background_sample_idxs,
+                    test_data,
+                    self._get_model_cfgs(),
                 )
+
             (
                 batch_weak_estimators,
                 batch_agg_preds,
                 batch_agg_scores,
-                batch_weak_estimator_val_preds,
-                batch_weak_estimator_val_scores,
+                batch_val_preds,
+                batch_val_scores,
+                batch_test_preds,
+                batch_test_scores,
             ) = zip(*results)
 
-            # add fit results to running variables
             weak_estimators.extend(batch_weak_estimators)
             aggregation_preds.extend(batch_agg_preds)
-            weak_estimator_val_preds.extend(batch_weak_estimator_val_preds)
+            weak_estimator_val_preds.extend(batch_val_preds)
+            weak_estimator_test_preds.extend(batch_test_preds)
             metrics["geno_aggregation_scores"].extend(batch_agg_scores)
-            metrics["geno_weak_estimator_val"].extend(batch_weak_estimator_val_scores)
+            metrics["geno_weak_estimator_val"].extend(batch_val_scores)
+            metrics["geno_weak_estimator_test"].extend(batch_test_scores)
 
-            # calibrate aggregator using held-out agg set (never train or val)
-            _group_size = self.train_cfg.batch_size if self.cfg.is_ensemble else 1
+            _group_size = self._filter_group_size()
             if self.cfg.aggregator_config.hold_out_neeeded:
                 self.aggregator.calibrate(
                     agg_scores=metrics["geno_aggregation_scores"],
@@ -817,80 +1232,78 @@ class GenoEstimator:
                 )
 
             if val_data:
-                y_val = val_data.get_labels(use_resids=False)  # self.cfg.use_resids
-                batch_strong_estimator_val_pred = self.aggregator(weak_estimator_val_preds)
-                batch_strong_estimator_val_metric = utils.score(
+                y_val = val_data.get_labels(use_resids=False)
+                batch_strong_val_pred = self.aggregator(weak_estimator_val_preds)
+                batch_strong_val_metric = utils.score(
                     y_val,
-                    batch_strong_estimator_val_pred,  # no sigmoid bc prob space for cls
+                    batch_strong_val_pred,
                     self.train_cfg.scorer,
                     val_data.cfg.classification,
                 )
-                metrics["geno_strong_estimator_val"].append(batch_strong_estimator_val_metric)
+                metrics["geno_strong_estimator_val"].append(batch_strong_val_metric)
 
-            # early stopping logic
+            if test_data:
+                y_test = test_data.get_labels(use_resids=False)
+                batch_strong_test_pred = self.aggregator(weak_estimator_test_preds)
+                batch_strong_test_metric = utils.score(
+                    y_test,
+                    batch_strong_test_pred,
+                    self.train_cfg.scorer,
+                    test_data.cfg.classification,
+                )
+                metrics["geno_strong_estimator_test"].append(batch_strong_test_metric)
+
             if self.train_cfg.patience > 0:
                 if val_data is None:
                     raise ValueError("Cannot use early stopping without validation set!")
-
-                if batch_strong_estimator_val_metric > current_best_val:
-                    current_best_val = batch_strong_estimator_val_metric
+                if batch_strong_val_metric > current_best_val:
+                    current_best_val = batch_strong_val_metric
                     best_iter = batch_idx
                     patience_counter = 0
                 else:
                     patience_counter += 1
-
                 if patience_counter >= self.train_cfg.patience:
-                    break  # recalibration after for looop
+                    break
 
-            # logging to wandb
             if self.train_cfg.log_with_wandb:
-                strong_estimator_metrics = {
+                strong_metrics = {
                     k: metrics[k][-1]
                     for k in [
                         "geno_strong_estimator_train",
                         "geno_strong_estimator_val",
+                        "geno_strong_estimator_test",
                     ]
                     if metrics[k]
                 }
-                weak_estimator_metrics = {
+                weak_metrics = {
                     k: metrics[k][-self.train_cfg.batch_size :]
-                    for k in ["geno_weak_estimator_val", "geno_aggregation_scores"]
+                    for k in [
+                        "geno_weak_estimator_val",
+                        "geno_weak_estimator_test",
+                        "geno_aggregation_scores",
+                    ]
                     if metrics[k]
                 }
-
                 estimator_idx = batch_idx * self.train_cfg.batch_size
                 for i in range(self.train_cfg.batch_size):
                     log_payload = {"estimator_idx": estimator_idx + i}
-                    if strong_estimator_metrics and i == 0:
-                        log_payload.update(strong_estimator_metrics)
-                    log_payload.update({k: v[i] for k, v in weak_estimator_metrics.items()})
-                    # For ensemble: also log metrics tagged by estimator type
+                    if strong_metrics and i == 0:
+                        log_payload.update(strong_metrics)
+                    log_payload.update({k: v[i] for k, v in weak_metrics.items()})
                     if self.cfg.is_ensemble:
                         model_name = batch_weak_estimators[i].cfg.model_name
                         log_payload["estimator_type"] = model_name
-                        for k, v in weak_estimator_metrics.items():
+                        for k, v in weak_metrics.items():
                             log_payload[f"{k}_{model_name}"] = v[i]
                     wandb.log(log_payload, step=estimator_idx + i)
 
-            # update progress bar
             if val_data:
-                latest_weak_metric = sum(metrics["geno_weak_estimator_val"]) / len(
+                latest_weak = sum(metrics["geno_weak_estimator_val"]) / len(
                     metrics["geno_weak_estimator_val"]
                 )
-                latest_strong_metric = batch_strong_estimator_val_metric
-                desc = (
-                    f"Batch={batch_idx}: Avg weak val {self.train_cfg.scorer}={latest_weak_metric:.4f} - "
-                    f"Strong val {self.train_cfg.scorer}={latest_strong_metric:.4f}"
-                )
-                desc += f" - Trained={(batch_idx + 1) * self.train_cfg.batch_size}"
-                progress_bar.set_description(desc)
-            elif metrics["geno_aggregation_scores"]:
-                latest_weak_metric = (
-                    sum(metrics["geno_aggregation_scores"][-self.train_cfg.batch_size :])
-                    / self.train_cfg.batch_size
-                )
                 progress_bar.set_description(
-                    f"Batch={batch_idx}: Avg weak agg {self.train_cfg.scorer}={latest_weak_metric:.4f} - "
+                    f"Batch={batch_idx}: Avg weak val {self.train_cfg.scorer}={latest_weak:.4f} - "
+                    f"Strong val {self.train_cfg.scorer}={batch_strong_val_metric:.4f} - "
                     f"Trained={(batch_idx + 1) * self.train_cfg.batch_size}"
                 )
             else:
@@ -898,16 +1311,21 @@ class GenoEstimator:
                     f"Batch={batch_idx} - Trained={(batch_idx + 1) * self.train_cfg.batch_size}"
                 )
 
+        self._fold_group_cache = None
+        if self._fold_ids is not None:
+            fa = self._fold_ids.rename_axis("sample_idx").reset_index()
+            fa["in_training"] = np.isin(fa["sample_idx"].to_numpy(), self._trained_sample_idxs)
+            self.fold_assignment = fa
+
         if self.train_cfg.patience > 0 and val_data is not None:
-            # Always use the best model
             best_n_estimators = (best_iter + 1) * self.train_cfg.batch_size
             if best_n_estimators < len(weak_estimators):
                 self._logger.info(
-                    f"Early stopping at batch {batch_idx + 1}. Best batch: {best_iter + 1} ({best_n_estimators} estimators)."
+                    f"Early stopping at batch {batch_idx + 1}. Best batch: {best_iter + 1} "
+                    f"({best_n_estimators} estimators)."
                 )
                 weak_estimators = weak_estimators[:best_n_estimators]
-                # recalibrate aggregator on selected estimators
-                _group_size = self.train_cfg.batch_size if self.cfg.is_ensemble else 1
+                _group_size = self._filter_group_size()
                 if self.cfg.aggregator_config.hold_out_neeeded:
                     self.aggregator.calibrate(
                         agg_scores=metrics["geno_aggregation_scores"][:best_n_estimators],
@@ -922,12 +1340,6 @@ class GenoEstimator:
                         group_size=_group_size,
                     )
 
-        # Discard weak estimators that did not pass the aggregator's filter (e.g.
-        # top-p-percentile). Filtering used to be applied as a boolean mask threaded
-        # through every downstream prediction/SHAP/interaction computation; instead we
-        # physically drop the filtered-out estimators here -- the same way early
-        # stopping above drops batches -- so every downstream consumer of self.model
-        # only ever sees estimators that are actually used.
         n_final_estimators = len(weak_estimators)
         final_filter_mask = self.aggregator.filter_mask
         if final_filter_mask is not None and not final_filter_mask.all():
@@ -956,11 +1368,6 @@ class GenoEstimator:
                 )
                 if keep
             ]
-
-            # The kept estimators already passed the filter, so recalibrate without
-            # re-filtering: reset filter_mask and temporarily disable filter_strat so
-            # the aggregation strategy (mean / loss-weighted / stacking) is refit on
-            # exactly the surviving estimators instead of re-applying the threshold.
             self.aggregator.filter_mask = None
             original_filter_strat = self.aggregator.cfg.filter_strat
             self.aggregator.cfg.filter_strat = "none"
@@ -977,116 +1384,705 @@ class GenoEstimator:
             finally:
                 self.aggregator.cfg.filter_strat = original_filter_strat
 
-        # init final model
         self._init_model(weak_estimators)
+        # Preserve full-panel marginal stats (neglogp, LD_SCORE) on self.annotation_df if available
+        for col in ("neglogp", "LD_SCORE"):
+            if col in train_data.genotype.annotation_df.columns:
+                self.annotation_df[col] = (
+                    train_data.genotype.annotation_df[col]
+                    .reindex(self.annotation_df.index)
+                    .to_numpy()
+                )
 
         if self.cfg.compute_interactions and self.train_cfg.compute_shap:
-            self._compute_and_aggregate_interactions(train_data, background_sample_idxs)
+            try:
+                self._compute_and_aggregate_interactions(train_data, background_sample_idxs)
+            except Exception:
+                self._logger.exception(
+                    "SHAP interaction / decomposition stage failed; continuing without it."
+                )
+
+    def _sample_explain_idxs(self, train_data: DataSet, n_samples_shap: int) -> npt.NDArray:
+        sample_idxs = train_data.phenotype.sample_idxs
+        if len(sample_idxs) > n_samples_shap:
+            sample_idxs = data_utils.adaptive_sampling(
+                sample_idxs,
+                train_data.phenotype.y,
+                train_data.cfg.classification,
+                size=n_samples_shap,
+                k=1,
+                strategy="balanced",
+                rng=np.random.default_rng(self.train_cfg.seed),
+            )
+        return np.unique(sample_idxs).astype(np.uint32)
+
+    @staticmethod
+    def _decomposition_summary_row(
+        estimator_idx: int,
+        model: WeakGenoEstimator,
+        main_effect_mean: float,
+        interaction_effect_mean: float,
+    ) -> dict:
+        decomp = model.decomposition
+        raw_var = float(np.var(decomp["raw_pred"]))
+        return {
+            "estimator_idx": estimator_idx,
+            "model_name": model.cfg.model_name,
+            "n_samples": int(len(decomp)),
+            "base_value": model.expected_value,
+            "main_effect_mean": float(main_effect_mean),
+            "interaction_effect_mean": float(interaction_effect_mean),
+            "additive_mean": float(decomp["additive"].mean()),
+            "nonadditive_mean": float(decomp["nonadditive"].mean()),
+            "raw_pred_mean": float(decomp["raw_pred"].mean()),
+            "nonadditive_var_share": (
+                float(np.var(decomp["nonadditive"]) / raw_var) if raw_var > 0 else np.nan
+            ),
+            "local_accuracy_max_err": getattr(model, "local_accuracy_max_err", None),
+            **{
+                f"{c}_var_share": float(np.var(decomp[c]) / raw_var) if raw_var > 0 else np.nan
+                for c in decomp.columns
+                if c.startswith("nonadditive_")
+            },
+            **{
+                f"n_pairs_{k}": v
+                for k, v in (getattr(model, "n_pairs_in_sets", None) or {}).items()
+            },
+        }
+
+    @staticmethod
+    def _process_rss_mb() -> float:
+        try:
+            with open("/proc/self/statm") as f:
+                resident_pages = int(f.read().split()[1])
+            return resident_pages * os.sysconf("SC_PAGE_SIZE") / 1e6
+        except Exception:
+            return 0.0
+
+    def _interaction_n_jobs(
+        self,
+        n_tasks: int,
+        n_features: int,
+        chunk_size: int,
+        n_rows: int = 0,
+        n_batch_features: int = 0,
+    ) -> int:
+        per_worker_mb = 1.2 * ((chunk_size + 6) * n_features * n_features * 8) / 1e6 + 1_500
+        if os.environ.get("GENOMEN_OBLIVIOUS_SHAP", "1") == "1":
+            per_worker_mb = (
+                1_500 + 4096 * min(n_features * (n_features + 1) // 2, 100_000) * 8 / 1e6
+            )
+        per_worker_mb += 4 * n_rows * n_batch_features * 4 / 1e6
+        ram_mb = float(
+            os.environ.get(
+                "GENOMEN_INTERACTION_RAM_MB", getattr(self.train_cfg, "ram_mb", None) or 16_000
+            )
+        )
+        parent_mb = self._process_rss_mb()
+        budget_mb = 0.9 * ram_mb - parent_mb
+        by_memory = max(1, int(budget_mb / per_worker_mb))
+        n_cpu = self.train_cfg.n_jobs if self.train_cfg.n_jobs and self.train_cfg.n_jobs > 0 else 1
+        return max(1, min(n_cpu, n_tasks, by_memory))
+
+    def compute_decomposition(
+        self,
+        data_set: DataSet,
+        sample_idxs: npt.NDArray,
+        *,
+        chunk_size: int = 1,
+        n_jobs: int | None = None,
+        pair_sets: dict | None = None,
+        pair_columns: pd.DataFrame | None = None,
+        pair_bins: dict | None = None,
+    ) -> dict | None:
+        explain_sample_idxs = np.unique(np.asarray(sample_idxs)).astype(np.uint32)
+        return self._run_interaction_stage(
+            data_set,
+            explain_sample_idxs,
+            chunk_size=chunk_size,
+            n_jobs=n_jobs,
+            per_individual=True,
+            pair_sets=pair_sets,
+            pair_columns=pair_columns,
+            pair_bins=pair_bins,
+        )
 
     def _compute_and_aggregate_interactions(
         self,
         train_data: DataSet,
         background_sample_idxs: npt.NDArray | None,
         n_samples_shap: int = 2_000,
-        chunk_size: int = 20,
+        chunk_size: int = 1,
+        n_jobs: int | None = None,
     ) -> None:
-        """Compute SHAP interaction values post-training for surviving tree estimators."""
+        if background_sample_idxs is not None and len(background_sample_idxs) > 0:
+            explain_sample_idxs = np.unique(np.asarray(background_sample_idxs)).astype(np.uint32)
+        else:
+            explain_sample_idxs = self._sample_explain_idxs(train_data, n_samples_shap)
+
+        result = self._run_interaction_stage(
+            train_data,
+            explain_sample_idxs,
+            chunk_size=chunk_size,
+            n_jobs=n_jobs,
+            per_individual=self.cfg.decompose_per_individual,
+        )
+        if result is None:
+            return
+        self.decomposition_summary = result["summary"]
+        if result["main_effects"] is not None:
+            self.annotation_df = self.annotation_df.drop(
+                columns=["shap_main_effect", "shap_main_effect_abs"], errors="ignore"
+            ).join(result["main_effects"], how="left")
+        self.decomposition = result["decomposition"]
+        if result["interactions"] is not None:
+            self.interactions = result["interactions"]
+        self.member_interactions = result.get("member_interactions")
+        self.member_variants = result.get("member_variants")
+
+    def _type_weight_shares(
+        self, is_tree: npt.NDArray, kept: npt.NDArray
+    ) -> tuple[float, float] | None:
+        strat = self.aggregator.cfg.agg_strat
+        kept = np.asarray(kept, dtype=bool)
+        if strat == "mean":
+            w = kept.astype(float)
+        elif strat == "loss-weighted-average":
+            w = np.asarray(self.aggregator.agg_weights, dtype=float)
+            w = w * kept if len(w) == len(kept) else kept.astype(float)
+        else:
+            return None
+        total = float(w.sum())
+        if total <= 0:
+            return None
+        return float(w[~is_tree].sum() / total), float(w[is_tree].sum() / total)
+
+    def _add_ensemble_columns(
+        self,
+        decomposition: pd.DataFrame,
+        data_set: DataSet,
+        explain_sample_idxs: npt.NDArray,
+        tree_model_pairs: list,
+        filter_mask: npt.NDArray | None,
+        tree_frames: dict,
+    ) -> dict | None:
+        n_models = len(self.model)
+        n_rows = len(decomposition)
+        for col in self.ENSEMBLE_COLS:
+            decomposition[col] = np.nan
+        kept = (
+            np.ones(n_models, dtype=bool)
+            if filter_mask is None
+            else np.asarray(filter_mask, dtype=bool)
+        )
+        is_tree = np.zeros(n_models, dtype=bool)
+        is_tree[[i for i, _ in tree_model_pairs]] = True
+        nontree_pairs = [(i, m) for i, m in enumerate(self.model) if kept[i] and not is_tree[i]]
+
+        shares = self._type_weight_shares(is_tree, kept)
+        if shares is None:
+            return None
+        w_linear, w_tree = shares
+
+        member_preds = {
+            i: np.asarray(
+                self._weak_estimator_predict(m, data_set, sample_idxs=explain_sample_idxs),
+                dtype=float,
+            )
+            for i, m in nontree_pairs
+        }
+        linear_pred = np.full(n_rows, np.nan)
+        if member_preds:
+            lin_df = pd.concat(
+                [
+                    pd.DataFrame({"linear_pred": p, "estimator_idx": i}, index=explain_sample_idxs)
+                    for i, p in member_preds.items()
+                ]
+            )
+            lin_agg = (
+                lin_df.groupby(level=0, sort=True)
+                .apply(
+                    lambda grp: self.aggregator.aggregate_group(
+                        group=grp,
+                        columns=["linear_pred"],
+                        n_estimators=n_models,
+                        aggregate_coeffs=False,
+                        filter_mask=filter_mask,
+                    ),
+                    include_groups=False,
+                )
+                .sort_index()
+            )
+            linear_pred = lin_agg["linear_pred"].reindex(decomposition.index).to_numpy()
+        else:
+            w_linear, w_tree = 0.0, 1.0
+
+        decomposition["linear_pred"] = linear_pred
+        decomposition["w_linear"] = w_linear
+        decomposition["w_tree"] = w_tree
+        lin_term = np.nan_to_num(linear_pred, nan=0.0) * w_linear
+        decomposition["ensemble_additive"] = (
+            lin_term + w_tree * decomposition["additive"].to_numpy()
+        )
+        decomposition["ensemble_nonadditive"] = w_tree * decomposition["nonadditive"].to_numpy()
+        decomposition["ensemble_raw"] = (
+            decomposition["ensemble_additive"].to_numpy()
+            + decomposition["ensemble_nonadditive"].to_numpy()
+        )
+        for col in [c for c in decomposition.columns if c.startswith("nonadditive_")]:
+            name = col[len("nonadditive_") :]
+            decomposition[f"ensemble_nonadditive_{name}"] = w_tree * decomposition[col].to_numpy()
+            decomposition[f"ensemble_raw_{name}"] = (
+                decomposition["ensemble_additive"].to_numpy()
+                + decomposition[f"ensemble_nonadditive_{name}"].to_numpy()
+            )
+
+        all_preds = []
+        for i, m in enumerate(self.model):
+            if not kept[i]:
+                all_preds.append(np.zeros(n_rows))
+            elif i in member_preds:
+                all_preds.append(member_preds[i])
+            elif i in tree_frames:
+                all_preds.append(tree_frames[i]["raw_pred"].reindex(decomposition.index).to_numpy())
+            else:
+                all_preds.append(
+                    np.asarray(
+                        self._weak_estimator_predict(m, data_set, sample_idxs=explain_sample_idxs),
+                        dtype=float,
+                    )
+                )
+        geno_pred = np.asarray(self.aggregator(all_preds), dtype=float).reshape(-1)
+        max_abs_err = float(np.nanmax(np.abs(decomposition["ensemble_raw"].to_numpy() - geno_pred)))
+        return {
+            "w_linear": w_linear,
+            "w_tree": w_tree,
+            "n_linear": len(nontree_pairs),
+            "n_tree": int(is_tree[kept].sum()),
+            "max_abs_err": max_abs_err,
+        }
+
+    @staticmethod
+    def _local_pair_idxs(variant_idxs: npt.NDArray, pairs: pd.DataFrame) -> tuple:
+        pos = pd.Series(np.arange(len(variant_idxs)), index=np.asarray(variant_idxs))
+        li = pos.reindex(pairs["variant_i"].to_numpy()).to_numpy(dtype=float)
+        lj = pos.reindex(pairs["variant_j"].to_numpy()).to_numpy(dtype=float)
+        keep = np.flatnonzero(~(np.isnan(li) | np.isnan(lj)))
+        return np.stack([li[keep], lj[keep]], axis=1).astype(np.int64), keep
+
+    @staticmethod
+    def _pair_membership_counts(
+        member_variant_idxs: list,
+        variant_i: npt.NDArray,
+        variant_j: npt.NDArray,
+        chunk: int = 200_000,
+    ) -> npt.NDArray:
+        all_vidx = np.unique(np.concatenate([np.asarray(v) for v in member_variant_idxs]))
+        col = pd.Series(np.arange(len(all_vidx)), index=all_vidx)
+        M = np.zeros((len(member_variant_idxs), len(all_vidx)), dtype=bool)
+        for e, vidx in enumerate(member_variant_idxs):
+            M[e, col.reindex(np.asarray(vidx)).to_numpy(dtype=np.int64)] = True
+        ci = col.reindex(np.asarray(variant_i)).to_numpy()
+        cj = col.reindex(np.asarray(variant_j)).to_numpy()
+        out = np.zeros(len(ci), dtype=np.int64)
+        valid = ~(np.isnan(ci) | np.isnan(cj))
+        ci = (
+            ci.astype(np.int64, copy=False)
+            if valid.all()
+            else np.where(valid, ci, 0).astype(np.int64)
+        )
+        cj = (
+            cj.astype(np.int64, copy=False)
+            if valid.all()
+            else np.where(valid, cj, 0).astype(np.int64)
+        )
+        for start in range(0, len(ci), chunk):
+            sl = slice(start, start + chunk)
+            out[sl] = (M[:, ci[sl]] & M[:, cj[sl]]).sum(axis=0)
+        out[~valid] = 0
+        return out
+
+    def _run_interaction_stage(
+        self,
+        data_set: DataSet,
+        explain_sample_idxs: npt.NDArray,
+        *,
+        chunk_size: int,
+        n_jobs: int | None,
+        per_individual: bool,
+        pair_sets: dict | None = None,
+        pair_columns: pd.DataFrame | None = None,
+        pair_bins: dict | None = None,
+    ) -> dict | None:
         tree_model_pairs = [
-            (i, m)
-            for i, m in enumerate(self.model)
-            if m.cfg.model_name in ["lightgbm", "xgboost", "catboost"]
+            (i, m) for i, m in enumerate(self.model) if m.cfg.model_name in self.TREE_MODEL_NAMES
         ]
         if not tree_model_pairs:
-            return
+            return None
 
         filter_mask = self.aggregator.filter_mask
         if filter_mask is not None:
             tree_model_pairs = [(i, m) for i, m in tree_model_pairs if filter_mask[i]]
         if not tree_model_pairs:
-            return
+            return None
 
-        all_sample_idxs = train_data.phenotype.sample_idxs
+        n_features = max(len(m.variant_idxs) for _, m in tree_model_pairs)
+        if n_jobs is None:
+            n_used = max(m.n_used_features() for _, m in tree_model_pairs)
+            n_jobs = self._interaction_n_jobs(
+                len(tree_model_pairs),
+                n_used,
+                chunk_size,
+                n_rows=len(explain_sample_idxs),
+                n_batch_features=n_features,
+            )
 
-        self._logger.info(
-            f"Computing interaction values for {len(tree_model_pairs)} tree estimators sequentially..."
+        column_maps = {}
+        pair_contrib_sum = (
+            None
+            if pair_columns is None
+            else np.zeros((len(explain_sample_idxs), len(pair_columns)), dtype=np.float64)
         )
 
-        interact_dfs = []
+        def _tasks():
+            for global_i, model in tree_model_pairs:
+                explain_batch = data_set[explain_sample_idxs, model.variant_idxs]
+                local_sets = None
+                if pair_sets:
+                    local_sets = {
+                        name: self._local_pair_idxs(model.variant_idxs, df)[0]
+                        for name, df in pair_sets.items()
+                    }
+                    model.n_pairs_in_sets = {name: int(len(v)) for name, v in local_sets.items()}
+                local_cols = None
+                if pair_columns is not None:
+                    local_cols, column_maps[global_i] = self._local_pair_idxs(
+                        model.variant_idxs, pair_columns
+                    )
+                local_bins = None
+                if pair_bins:
+                    ann = self.annotation_df.reindex(model.variant_idxs)
+                    local_bins = {
+                        **pair_bins,
+                        "chr": ann["chr_name"].to_numpy(),
+                        "pos": ann["chr_position"].to_numpy(),
+                    }
+                yield delayed(interaction_worker)(
+                    model,
+                    explain_batch,
+                    explain_sample_idxs,
+                    chunk_size,
+                    local_sets,
+                    local_cols,
+                    local_bins,
+                )
+
+        interact_dfs, main_dfs, decomp_dfs, summary_rows = [], [], [], []
         pbar = tqdm(total=len(tree_model_pairs), desc="Computing interaction values")
         try:
-            for global_i, model in tree_model_pairs:
-                explain_batch = train_data[all_sample_idxs, model.variant_idxs]
-                bg_batch = (
-                    train_data[background_sample_idxs, model.variant_idxs]
-                    if background_sample_idxs is not None
-                    else None
-                )
-                model.compute_interaction_values(
-                    explain_batch,
-                    background=bg_batch,
-                    n_samples_shap=n_samples_shap,
-                    chunk_size=chunk_size,
-                )
-                variant_idxs = model.variant_idxs
-                interact_values = np.triu(model.interactions, k=1)
-                model.interactions = None
-                nz_rows, nz_cols = np.nonzero(interact_values)
-                if len(nz_rows) > 0:
-                    interact_dfs.append(
+            with parallel_config(backend="loky", inner_max_num_threads=1):
+                results = Parallel(
+                    n_jobs=n_jobs,
+                    return_as="generator",
+                    pre_dispatch="2*n_jobs",
+                    max_nbytes=None,
+                )(_tasks())
+                for (global_i, model), result in zip(tree_model_pairs, results):
+                    model.interactions = None
+                    model.expected_value = result["expected_value"]
+                    model.decomposition = result["decomposition"]
+                    model.local_accuracy_max_err = result.get("local_accuracy_max_err")
+                    if (
+                        pair_contrib_sum is not None
+                        and result.get("pair_contributions") is not None
+                    ):
+                        pair_contrib_sum[:, column_maps[global_i]] += result["pair_contributions"]
+                    if result["diag"] is None:
+                        pbar.update(1)
+                        continue
+                    variant_idxs = model.variant_idxs
+                    main_effects = result["diag"]
+                    main_dfs.append(
                         pd.DataFrame(
                             {
-                                "variant_i": variant_idxs[nz_rows],
-                                "variant_j": variant_idxs[nz_cols],
-                                "interact_values": interact_values[nz_rows, nz_cols],
+                                "variant_idx": variant_idxs,
+                                "shap_main_effect": main_effects,
+                                "shap_main_effect_abs": result["diag_abs"],
                                 "estimator_idx": global_i,
                             }
                         )
                     )
-                del interact_values
-                pbar.update(1)
+                    rows, cols, vals = result["rows"], result["cols"], result["vals"]
+                    if len(rows) > 0:
+                        vals_abs = result["vals_abs"]
+                        top_k = int(getattr(self.cfg, "interaction_top_k", 0) or 0)
+                        top_flag = np.zeros(len(vals_abs), dtype=np.float64)
+                        if top_k > 0:
+                            top_flag[np.argsort(-vals_abs, kind="stable")[:top_k]] = 1.0
+                        interact_dfs.append(
+                            pd.DataFrame(
+                                {
+                                    "variant_i": variant_idxs[rows],
+                                    "variant_j": variant_idxs[cols],
+                                    "interact_values": vals,
+                                    "interact_values_abs": vals_abs,
+                                    "interact_values_rms": result["vals_rms"],
+                                    "interact_values_abs_carrier": result.get("vals_abs_carrier"),
+                                    "n_joint_carriers": result.get("n_carriers"),
+                                    "top_flag": top_flag,
+                                    "estimator_idx": global_i,
+                                }
+                            )
+                        )
+                    summary_rows.append(
+                        self._decomposition_summary_row(
+                            global_i, model, main_effects.sum(), vals.sum()
+                        )
+                    )
+                    if per_individual:
+                        decomp = model.decomposition.copy()
+                        decomp["estimator_idx"] = global_i
+                        decomp_dfs.append(decomp)
+                    pbar.update(1)
         finally:
             pbar.close()
 
-        if not interact_dfs:
-            return
+        summary_df = pd.DataFrame(summary_rows) if summary_rows else None
 
-        interact_df = pd.concat(interact_dfs, ignore_index=True)
-        interact_df[["variant_i", "variant_j"]] = interact_df[["variant_i", "variant_j"]].apply(
-            lambda x: pd.Series(sorted(x)), axis=1
-        )
-
-        interact_df = (
-            interact_df.groupby(["variant_i", "variant_j"], sort=True)
-            .apply(
-                lambda grp: self.aggregator.aggregate_group(
-                    group=grp,
-                    columns=["interact_values"],
-                    n_estimators=len(self.model),
-                    aggregate_coeffs=False,
-                    filter_mask=filter_mask,
-                ),
-                include_groups=False,
+        main_effects_agg = None
+        if main_dfs:
+            tree_mask = np.zeros(len(self.model), dtype=bool)
+            tree_mask[[i for i, _ in tree_model_pairs]] = True
+            main_filter_mask = tree_mask & filter_mask if filter_mask is not None else tree_mask
+            main_df = (
+                pd.concat(main_dfs, ignore_index=True)
+                .set_index("variant_idx", drop=True)
+                .groupby(level=0, sort=True)
+                .apply(
+                    lambda grp: self.aggregator.aggregate_group(
+                        group=grp,
+                        columns=["shap_main_effect", "shap_main_effect_abs"],
+                        n_estimators=len(self.model),
+                        aggregate_coeffs=True,
+                        filter_mask=main_filter_mask,
+                    ),
+                    include_groups=False,
+                )
+                .sort_index()
             )
-            .sort_index()
-            .reset_index()
-        )
+            main_effects_agg = main_df[["shap_main_effect", "shap_main_effect_abs"]]
 
-        interact_df = interact_df.merge(
-            self.annotation_df.rename(
-                columns={"chr_name": "chr_i", "chr_position": "pos_i", "snp": "snp_i"}
-            )[["chr_i", "pos_i", "snp_i"]],
-            left_on="variant_i",
-            right_index=True,
-            how="left",
-        ).merge(
-            self.annotation_df.rename(
-                columns={"chr_name": "chr_j", "chr_position": "pos_j", "snp": "snp_j"}
-            )[["chr_j", "pos_j", "snp_j"]],
-            left_on="variant_j",
-            right_index=True,
-            how="left",
-        )
-        self.interactions = interact_df
+        decomposition = None
+        ensemble_info = None
+        if decomp_dfs:
+            decomp_df = pd.concat(decomp_dfs)
+            set_cols = [c for c in decomp_df.columns if c.startswith(("nonadditive_", "raw_pred_"))]
+            n_contributing = decomp_df.groupby(level=0).size()
+            agg_decomp_df = (
+                decomp_df.groupby(level=0, sort=True)
+                .apply(
+                    lambda grp: self.aggregator.aggregate_group(
+                        group=grp,
+                        columns=self.DECOMPOSITION_COLS + set_cols,
+                        n_estimators=len(self.model),
+                        aggregate_coeffs=False,
+                        filter_mask=filter_mask,
+                    ),
+                    include_groups=False,
+                )
+                .sort_index()
+            )
+            agg_decomp_df["n_estimators"] = n_contributing.reindex(agg_decomp_df.index).astype(int)
+            pheno = data_set.phenotype
+            iid_map = pheno.annotation_df["iid"]
+            if hasattr(pheno, "_is_duplicate"):
+                iid_map = iid_map[~pheno._is_duplicate]
+            agg_decomp_df["iid"] = agg_decomp_df.index.map(iid_map)
+            agg_decomp_df.index.name = "sample_idx"
+            decomposition = agg_decomp_df
+            tree_frames = {int(f["estimator_idx"].iloc[0]): f for f in decomp_dfs}
+            ensemble_info = self._add_ensemble_columns(
+                decomposition,
+                data_set,
+                explain_sample_idxs,
+                tree_model_pairs,
+                filter_mask,
+                tree_frames,
+            )
+            if ensemble_info is not None and summary_df is not None:
+                for key in ("w_linear", "w_tree", "max_abs_err"):
+                    summary_df[f"ensemble_{key}"] = ensemble_info[key]
+
+        interactions = None
+        member_interactions = None
+        if interact_dfs:
+            interact_df = pd.concat(interact_dfs, ignore_index=True)
+            vi = interact_df[["variant_i", "variant_j"]].to_numpy()
+            interact_df["variant_i"] = vi.min(axis=1)
+            interact_df["variant_j"] = vi.max(axis=1)
+            if getattr(self.cfg, "keep_member_interactions", False):
+                top_k = int(getattr(self.cfg, "member_interactions_top_k", 20_000))
+                member_cols = [
+                    "variant_i",
+                    "variant_j",
+                    "interact_values_rms",
+                    "interact_values_abs",
+                    "interact_values_abs_carrier",
+                    "n_joint_carriers",
+                    "estimator_idx",
+                ]
+                member_interactions = (
+                    interact_df[[c for c in member_cols if c in interact_df]]
+                    .sort_values("interact_values_rms", ascending=False)
+                    .groupby("estimator_idx", sort=True)
+                    .head(top_k)
+                    .reset_index(drop=True)
+                )
+
+            # Vectorized aggregation across kept estimators (avoids per-pair pandas .apply)
+            strat = self.aggregator.cfg.agg_strat
+            n_models = len(self.model)
+            kept = (
+                np.ones(n_models, dtype=bool)
+                if filter_mask is None
+                else np.asarray(filter_mask, dtype=bool)
+            )
+            if strat in ("mean", "loss-weighted-average"):
+                w_all = (
+                    np.ones(n_models, dtype=np.float64)
+                    if strat == "mean"
+                    else np.asarray(self.aggregator.agg_weights, dtype=np.float64)
+                )
+                w_all = np.where(kept, w_all, 0.0)
+                est_idx = interact_df["estimator_idx"].to_numpy(dtype=np.int64)
+                in_kept = kept[est_idx]
+                sub_df = interact_df[in_kept]
+                p_i = sub_df["variant_i"].to_numpy(dtype=np.int64)
+                p_j = sub_df["variant_j"].to_numpy(dtype=np.int64)
+                keys = p_i * (1 << 32) + p_j
+                u_keys, inv = np.unique(keys, return_inverse=True)
+                w_row = w_all[sub_df["estimator_idx"].to_numpy(dtype=np.int64)]
+                n_u = len(u_keys)
+                agg_cols = {}
+                for col in self.INTERACTION_SCORE_COLS:
+                    vals = sub_df[col].to_numpy(dtype=np.float64)
+                    fin = np.isfinite(vals)
+                    num = np.bincount(inv, weights=np.where(fin, vals * w_row, 0.0), minlength=n_u)
+                    den = np.bincount(inv, weights=np.where(fin, w_row, 0.0), minlength=n_u)
+                    agg_cols[col] = num / np.where(den > 0, den, 1.0)
+                n_seen_arr = np.bincount(
+                    (
+                        np.unique(keys, return_inverse=True)[1]
+                        if filter_mask is None
+                        else np.searchsorted(
+                            u_keys,
+                            interact_df["variant_i"].to_numpy(np.int64) * (1 << 32)
+                            + interact_df["variant_j"].to_numpy(np.int64),
+                        )
+                    ),
+                    minlength=n_u,
+                )
+                if filter_mask is not None:
+                    # Exact seen count across all rows matching u_keys
+                    all_keys = interact_df["variant_i"].to_numpy(np.int64) * (
+                        1 << 32
+                    ) + interact_df["variant_j"].to_numpy(np.int64)
+                    pos_k = np.searchsorted(u_keys, all_keys)
+                    hit_k = (pos_k < n_u) & (u_keys[np.minimum(pos_k, max(n_u - 1, 0))] == all_keys)
+                    n_seen_arr = np.bincount(pos_k[hit_k], minlength=n_u)
+                n_flagged_arr = np.bincount(
+                    inv, weights=sub_df["top_flag"].to_numpy(dtype=np.float64), minlength=n_u
+                )
+                uv_i = (u_keys >> 32).astype(np.int64)
+                uv_j = (u_keys & 0xFFFFFFFF).astype(np.int64)
+                interact_df = pd.DataFrame(
+                    agg_cols,
+                    index=pd.MultiIndex.from_arrays([uv_i, uv_j], names=["variant_i", "variant_j"]),
+                )
+                n_with_both = self._pair_membership_counts(
+                    [m.variant_idxs for _, m in tree_model_pairs], uv_i, uv_j
+                )
+                interact_df["interact_values_selfreq"] = n_flagged_arr / np.maximum(n_with_both, 1)
+                interact_df["n_estimators_with_both"] = n_with_both
+                interact_df["n_estimators_seen"] = n_seen_arr
+                interact_df = interact_df.reset_index()
+            else:
+                grouped = interact_df.groupby(["variant_i", "variant_j"], sort=True)
+                n_seen = grouped.size().rename("n_estimators_seen")
+                n_flagged = grouped["top_flag"].sum()
+                interact_df = grouped.apply(
+                    lambda grp: self.aggregator.aggregate_group(
+                        group=grp,
+                        columns=self.INTERACTION_SCORE_COLS,
+                        n_estimators=len(self.model),
+                        aggregate_coeffs=False,
+                        filter_mask=filter_mask,
+                    ),
+                    include_groups=False,
+                ).sort_index()
+                pair_index = interact_df.index
+                n_with_both = self._pair_membership_counts(
+                    [m.variant_idxs for _, m in tree_model_pairs],
+                    pair_index.get_level_values(0).to_numpy(),
+                    pair_index.get_level_values(1).to_numpy(),
+                )
+                interact_df["interact_values_selfreq"] = n_flagged.reindex(
+                    pair_index
+                ).to_numpy() / np.maximum(n_with_both, 1)
+                interact_df["n_estimators_with_both"] = n_with_both
+                interact_df = interact_df.join(n_seen).reset_index()
+
+            interactions = interact_df.merge(
+                self.annotation_df.rename(
+                    columns={"chr_name": "chr_i", "chr_position": "pos_i", "snp": "snp_i"}
+                )[["chr_i", "pos_i", "snp_i"]],
+                left_on="variant_i",
+                right_index=True,
+                how="left",
+            ).merge(
+                self.annotation_df.rename(
+                    columns={"chr_name": "chr_j", "chr_position": "pos_j", "snp": "snp_j"}
+                )[["chr_j", "pos_j", "snp_j"]],
+                left_on="variant_j",
+                right_index=True,
+                how="left",
+            )
+
+        pair_contributions = None
+        if pair_contrib_sum is not None:
+            n_tree = max(len(decomp_dfs), 1)
+            labels = [
+                f"{int(i)}:{int(j)}"
+                for i, j in zip(pair_columns["variant_i"], pair_columns["variant_j"])
+            ]
+            pair_contributions = pd.DataFrame(
+                (pair_contrib_sum / n_tree).astype(np.float32),
+                columns=labels,
+                index=pd.Index(explain_sample_idxs, name="sample_idx"),
+            )
+
+        result = {
+            "summary": summary_df,
+            "main_effects": main_effects_agg,
+            "decomposition": decomposition,
+            "interactions": interactions,
+            "ensemble": ensemble_info,
+        }
+        if pair_contributions is not None:
+            result["pair_contributions"] = pair_contributions
+        if member_interactions is not None:
+            result["member_interactions"] = member_interactions
+            result["member_variants"] = pd.DataFrame(
+                {
+                    "estimator_idx": np.concatenate(
+                        [np.full(len(m.variant_idxs), i) for i, m in tree_model_pairs]
+                    ),
+                    "variant_idx": np.concatenate(
+                        [np.asarray(m.variant_idxs) for _, m in tree_model_pairs]
+                    ),
+                }
+            )
+        return result
 
     def _weak_estimator_predict(
         self,
@@ -1097,38 +2093,22 @@ class GenoEstimator:
     ) -> npt.NDArray:
         if data_batch is None:
             if data_set is None:
-                raise ValueError("Need to provdie at least one, 'data_batch' or 'data_set'.")
-            weak_estimator_variants = weak_estimator.variant_idxs
-            data_batch = data_set[sample_idxs, weak_estimator_variants]
-
-        pred = weak_estimator.predict(data_batch)
-
-        return pred
+                raise ValueError("Need to provide at least one of 'data_batch' or 'data_set'.")
+            data_batch = data_set[sample_idxs, weak_estimator.variant_idxs]
+        return weak_estimator.predict(data_batch)
 
     def _linear_weak_estimator_safe_predict(
         self, data_set: DataSet, v_chunk_min: int = 4096
     ) -> npt.NDArray:
-        """
-        Fast memory-safe prediction for aggregated linear models by streaming variant chunks.
-        Avoids constructing the full (n_samples x n_variants) matrix.
-        """
-        assert (
-            isinstance(self.model, list) and len(self.model) == 1
-        ), "Aggregated linear model expected"
+        assert isinstance(self.model, list) and len(self.model) == 1
         weak_estimator: WeakGenoEstimator = self.model[0]
 
-        self._logger.info(f"Using {self.cfg.model_config.ram_mb} MB of storage for inference")
-
-        # get non-zero coefficients (speeds up for L1) and intercept
         coef = weak_estimator.model.coef_
         if hasattr(coef, "_owner"):
-            # cuml access pattern
             coef = coef._owner.get()
         elif hasattr(coef, "values"):
-            # sklearn/pandas access pattern
             coef = coef.values.reshape(-1)
         else:
-            # numpy array
             coef = coef.reshape(-1)
         intercept = (
             weak_estimator.model.intercept_.item()
@@ -1137,18 +2117,14 @@ class GenoEstimator:
         )
 
         nonzero_mask = coef != 0
-        # if all coefs zero, return intercept for all samples
         if not np.any(nonzero_mask):
             base = np.full(len(data_set), intercept, dtype=np.float32)
-            if self.cfg.model_config.classification:
-                base = utils.sigmoid(base)
-            return base
+            return utils.sigmoid(base) if self.cfg.model_config.classification else base
         nonzero_coefs = coef[nonzero_mask].astype(np.float32, copy=False)
         nonzero_variant_idxs = weak_estimator.variant_idxs[nonzero_mask].astype(
             np.uint32, copy=False
         )
 
-        # compute size of chunk considering ram budget
         max_bytes = int(float(self.cfg.model_config.ram_mb) * 1024**2)
         n_samples = len(data_set)
         n_vars = len(nonzero_variant_idxs)
@@ -1161,45 +2137,35 @@ class GenoEstimator:
             batch_sample_idxs = all_sample_idxs[np.arange(sample_start_idx, sample_end_idx)]
             n_samples_batch = len(batch_sample_idxs)
             batch_preds = np.zeros(n_samples_batch, dtype=np.float32)
-
-            # compute variant chunk size given memory budget for float32 cast (4 bytes)
-            denom = max(1, (n_samples_batch) * 4)
-            v_chunk = max(1, min(n_vars, max_bytes // denom))
-
-            # stream over variants
+            v_chunk = max(1, min(n_vars, max_bytes // max(1, n_samples_batch * 4)))
             for variant_start_idx in range(0, n_vars, v_chunk):
                 variant_end_idx = min(n_vars, variant_start_idx + v_chunk)
-                batch_varaint_idxs = nonzero_variant_idxs[variant_start_idx:variant_end_idx]
+                batch_variant_idxs = nonzero_variant_idxs[variant_start_idx:variant_end_idx]
                 batch_coefs = nonzero_coefs[variant_start_idx:variant_end_idx]
-
-                batch = data_set[batch_sample_idxs, batch_varaint_idxs]
+                batch = data_set[batch_sample_idxs, batch_variant_idxs]
                 batch_preds += batch.X.astype(np.float32) @ batch_coefs
                 del batch
-            # add intercept
             batch_preds += intercept
-
+            if self.cfg.model_config.classification:
+                batch_preds = utils.sigmoid(batch_preds)
             all_preds.append(batch_preds)
 
         return np.concatenate(all_preds, axis=0)
 
     def predict(
-        self, data_set: DataSet, return_resids: bool = False, min_batch_size: int = 1
+        self,
+        data_set: DataSet,
+        return_resids: bool = False,
+        min_batch_size: int = 1,
     ) -> Tuple[npt.NDArray, npt.NDArray | None, "dict[str, npt.NDArray] | None"]:
-        # predict with weak estimators
         if (self.cfg.model_config.model_type == "linear") and (not self.cfg.is_ensemble):
             preds = self._linear_weak_estimator_safe_predict(data_set)
             per_type_preds = None
         elif self.train_cfg.backend == "gpu":
-            all_preds = []
-            model_iter = tqdm(
-                range(len(self.model)),
-                desc="Predict (Weak estimators)",
-                leave=False,
-            )
-            for i in model_iter:
-                preds = self._weak_estimator_predict(self.model[i], data_set)
-                all_preds.append(preds)
-
+            all_preds = [
+                self._weak_estimator_predict(self.model[i], data_set)
+                for i in tqdm(range(len(self.model)), desc="Predict (Weak estimators)", leave=False)
+            ]
             preds = self.aggregator(all_preds)
             per_type_preds = self._compute_per_type_preds(all_preds)
         else:
@@ -1210,33 +2176,24 @@ class GenoEstimator:
                 else self.train_cfg.batch_size
             )
             total_batches = math.ceil(len(self.model) / step)
-            batch_iter = tqdm(
+            for i in tqdm(
                 range(0, len(self.model), step),
                 total=total_batches,
                 desc="Predict (Weak estimators)",
                 leave=False,
-            )
-            for i in batch_iter:
+            ):
                 batch_estimators = self.model[i : i + step]
                 if self.cfg.is_ensemble:
                     variant_idxs = batch_estimators[0].variant_idxs
                     data_batch = data_set[:, variant_idxs]
-
-                    batch_preds = []
-                    for weak_estimator in batch_estimators:
-                        # do not use parallelism since data is the same
-                        pred = self._weak_estimator_predict(weak_estimator, data_set, data_batch)
-                        batch_preds.append(pred)
+                    batch_preds = [
+                        self._weak_estimator_predict(we, data_set, data_batch)
+                        for we in batch_estimators
+                    ]
                 else:
-                    batch_preds = Parallel(
-                        n_jobs=self.train_cfg.n_jobs,
-                        batch_size=step,
-                    )(
-                        delayed(self._weak_estimator_predict)(
-                            weak_estimator,
-                            data_set,
-                        )
-                        for weak_estimator in batch_estimators
+                    batch_preds = Parallel(n_jobs=self.train_cfg.n_jobs, batch_size=step)(
+                        delayed(self._weak_estimator_predict)(we, data_set)
+                        for we in batch_estimators
                     )
                 all_preds.extend(batch_preds)
 
@@ -1244,9 +2201,7 @@ class GenoEstimator:
             per_type_preds = self._compute_per_type_preds(all_preds)
 
         resid_preds = preds if return_resids else None
-        geno_preds = preds  # no sigmoid bc prob space for cls
-
-        return geno_preds, resid_preds, per_type_preds
+        return preds, resid_preds, per_type_preds
 
     def _compute_per_type_preds(
         self, all_preds: List[npt.NDArray]
@@ -1268,22 +2223,17 @@ class GenoEstimator:
     ) -> pd.DataFrame:
         concat_df = pd.concat(shap_dfs, ignore_index=False)
         variant_idxs = [c for c in concat_df.columns if c != "estimator_idx"]
-        chunks = []
-        print(
-            f"Aggregating chunk with n_estimatos={n_estimators} and filter_mask of shap {filter_mask.shape if filter_mask is not None else 'None'}"
-        )
-        for start_idx in range(0, len(variant_idxs), chunk_size):
-            end_idx = min(start_idx + chunk_size, len(variant_idxs))
-            chunk_variant_idxs = variant_idxs[start_idx:end_idx]
-            chunk_columns = chunk_variant_idxs + ["estimator_idx"]
-            chunk_df = concat_df[chunk_columns].copy()
-            chunk_shap_df = (
-                chunk_df.groupby(level=0, sort=True)
+        chunk_results = []
+        for start in range(0, len(variant_idxs), chunk_size):
+            chunk_cols = variant_idxs[start : start + chunk_size]
+            sub = concat_df[chunk_cols + ["estimator_idx"]]
+            agg = (
+                sub.groupby(level=0, sort=True)
                 .apply(
                     lambda grp: self.aggregator.aggregate_group(
                         group=grp,
+                        columns=chunk_cols,
                         n_estimators=n_estimators,
-                        columns=chunk_variant_idxs,
                         aggregate_coeffs=True,
                         filter_mask=filter_mask,
                     ),
@@ -1291,118 +2241,72 @@ class GenoEstimator:
                 )
                 .sort_index()
             )
-            chunks.append(chunk_shap_df)
-        return pd.concat(chunks, axis=1)
+            chunk_results.append(agg)
+        return pd.concat(chunk_results, axis=1)
 
     def compute_local_shap(
         self,
         data_set: DataSet,
-        background_samples: int = 500,
+        background_samples: int | None = None,
         seed: int = 42,
         *,
         sample_idxs: npt.NDArray | slice = slice(None),
         chunk_size: int = 2_000,
     ) -> dict[str, pd.DataFrame]:
-        sample_idxs = np.sort(sample_idxs).astype(np.uint32)
-        assert (
-            len(data_set) >= background_samples
-        ), "Dataset has to be larger than requested number of background samples"
+        if isinstance(sample_idxs, slice):
+            sample_idxs = data_set.phenotype.sample_idxs[sample_idxs]
+        sample_idxs = np.sort(np.asarray(sample_idxs)).astype(np.uint32)
+        if background_samples is None:
+            background_samples = self.cfg.n_shap_background
+        background_samples = min(background_samples, len(data_set))
 
         background_sample_idxs = data_set.get_background_sample_idxs(
             n_samples=background_samples, seed=seed
         )
+        iids = data_set.phenotype.annotation_df.loc[sample_idxs, "iid"].values
+        models = self.model if isinstance(self.model, list) else [self.model]
 
-        we_shap_values = []
-        batch_size = 2 * self.train_cfg.batch_size
-        n_batches = math.ceil(len(self.model) / batch_size)
-        for batch_idx in range(n_batches):
-            start_idx = batch_idx * batch_size
-            end_idx = min(start_idx + batch_size, len(self.model))
-            batch_we_shap_values = Parallel(n_jobs=self.train_cfg.n_jobs, backend="threading")(
-                delayed(self.model[i].compute_shap_values)(
-                    data_set[sample_idxs, self.model[i].variant_idxs],
-                    type="local",
-                    background=data_set[background_sample_idxs, self.model[i].variant_idxs],
-                )
-                for i in range(start_idx, end_idx)
+        all_shap_dfs = []
+        model_types = []
+        for idx, model in enumerate(models):
+            background_batch = data_set[background_sample_idxs, model.variant_idxs]
+            explain_batch = data_set[sample_idxs, model.variant_idxs]
+            local_shap = model.compute_shap_values(
+                explain_batch,
+                use_resids=self.cfg.use_resids,
+                type="local",
+                background=background_batch,
             )
-            we_shap_values.extend(batch_we_shap_values)
+            shap_df = pd.DataFrame(local_shap, index=sample_idxs, columns=model.variant_idxs)
+            shap_df["estimator_idx"] = idx
+            all_shap_dfs.append(shap_df)
+            model_types.append(model.cfg.model_type)
 
-        we_shap_dfs = []
-        for i, model in enumerate(self.model):
-            we_shap_df = pd.DataFrame(
-                we_shap_values[i], columns=model.variant_idxs, index=sample_idxs
-            )
-            we_shap_df["estimator_idx"] = i
-            we_shap_dfs.append(we_shap_df)
-
-        ensemble_df = self._aggregate_local_shap_chunks(we_shap_dfs, len(self.model), chunk_size)
-        ensemble_df["iid"] = ensemble_df.index.map(data_set.phenotype.annotation_df["iid"])
-        result = {"ensemble": ensemble_df}
+        n_estimators = len(models)
+        agg_df = self._aggregate_local_shap_chunks(all_shap_dfs, n_estimators, chunk_size)
+        agg_df["iid"] = iids
+        result = {"all": agg_df}
 
         if self.cfg.is_ensemble:
-            linear_idxs = [i for i, m in enumerate(self.model) if m.cfg.model_type == "linear"]
-            nonlinear_idxs = [i for i, m in enumerate(self.model) if m.cfg.model_type != "linear"]
-            for group_name, group_idxs in [("linear", linear_idxs), ("nonlinear", nonlinear_idxs)]:
+            for group_name, is_match in [
+                ("linear", lambda t: t == "linear"),
+                ("nonlinear", lambda t: t != "linear"),
+            ]:
+                group_idxs = [i for i, t in enumerate(model_types) if is_match(t)]
                 if not group_idxs:
                     continue
-                # Build type_mask (global length) and AND with filter_mask so that
-                # filtered-out estimators remain excluded in the per-type aggregation.
-                type_mask = np.zeros(len(self.model), dtype=bool)
-                for global_i in group_idxs:
-                    type_mask[global_i] = True
+                type_mask = np.zeros(n_estimators, dtype=bool)
+                type_mask[group_idxs] = True
                 group_filter_mask = (
                     type_mask & self.aggregator.filter_mask
                     if self.aggregator.filter_mask is not None
                     else type_mask
                 )
-                group_shap_dfs = []
-                for global_i in group_idxs:
-                    df = pd.DataFrame(
-                        we_shap_values[global_i],
-                        columns=self.model[global_i].variant_idxs,
-                        index=sample_idxs,
-                    )
-                    df["estimator_idx"] = global_i
-                    group_shap_dfs.append(df)
+                group_dfs = [all_shap_dfs[i] for i in group_idxs]
                 group_df = self._aggregate_local_shap_chunks(
-                    group_shap_dfs, len(self.model), chunk_size, filter_mask=group_filter_mask
+                    group_dfs, n_estimators, chunk_size, filter_mask=group_filter_mask
                 )
-                group_df["iid"] = group_df.index.map(data_set.phenotype.annotation_df["iid"])
+                group_df["iid"] = iids
                 result[group_name] = group_df
 
         return result
-
-    def get_interactions(
-        self,
-        data_set: DataSet,
-        *,
-        background: DataBatch | None = None,
-        sample_idxs: npt.NDArray | slice = slice(None),
-    ):
-        tree_models = [
-            model
-            for model in self.model
-            if model.cfg.model_name in ["lightgbm", "xgboost", "catboost"]
-        ]
-        if not tree_models:
-            raise ValueError(
-                "Can only compute interactions for tree-based models. No tree-based models found!"
-            )
-
-        if self.annotation_df is None or "shap_values" not in self.annotation_df:
-            raise ValueError(
-                "SHAP values not found in model anootation data. Model must be trained with 'train_cfg.compute_shap = True' to compute interaction values"
-            )
-
-        """abs_shap_values = np.abs(self.annotation_df["shap_values"].values)
-        percentile_threshold = np.percentile(abs_shap_values, p)
-        top_snp_mask = abs_shap_values >= percentile_threshold
-        top_variant_idxs = self.annotation_df.index.values[top_snp_mask]"""
-
-        # self._logger.info(f"Computing interaction values for {len(top_variant_idxs)} SNPs using {len(tree_models)} tree models...")
-        all_we_interactions = []
-        for model in tree_models:
-            explain_batch = data_set[sample_idxs, model.variant_idxs]
-            we_interactions = model.compute_interaction_values(explain_batch, background)
-            all_we_interactions.append(we_interactions)

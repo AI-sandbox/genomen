@@ -22,7 +22,7 @@ class PhenoSet:
 
         self.case_control_ratio = self.y.mean()
 
-        if residuals:
+        if residuals is not None:
             self.annotation_df["residuals"] = residuals
 
     @property
