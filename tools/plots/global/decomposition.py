@@ -256,9 +256,15 @@ def _panel(ax, sub: pd.DataFrame, title: str, value: str = "score", lo: str = "l
     offsets = np.linspace(-0.3, 0.3, len(keys)) if len(keys) > 1 else [0.0]
     for off, k in zip(offsets, keys):
         t = sub[sub["predictor"] == k].set_index("trait").reindex(traits)
-        err = [np.clip(t[value] - t[lo], 0, None), np.clip(t[hi] - t[value], 0, None)]
+        val_arr = t[value].to_numpy(dtype=float)
+        err = np.vstack(
+            [
+                np.clip(val_arr - t[lo].to_numpy(dtype=float), 0.0, None),
+                np.clip(t[hi].to_numpy(dtype=float) - val_arr, 0.0, None),
+            ]
+        )
         ax.errorbar(
-            t[value],
+            val_arr,
             np.arange(len(traits)) + off,
             xerr=err,
             fmt="o",

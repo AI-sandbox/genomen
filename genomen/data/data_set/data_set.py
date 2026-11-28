@@ -95,10 +95,10 @@ class DataSet:
             "_".join(self.cfg.populations),
             str(self.cfg.maf_threshold),
             str(self.cfg.include_x_chromosome),
-            str(getattr(self.cfg, "include_par", False)),
-            str(getattr(self.cfg, "include_y_chromosome", False)),
             str(self.cfg.sex if self.cfg.sex is not None else ""),
             covar_str,
+            *(["par"] if getattr(self.cfg, "include_par", False) else []),
+            *(["chrY"] if getattr(self.cfg, "include_y_chromosome", False) else []),
         ]
 
         hash_uid = hashlib.md5("".join(uid_parts).encode()).hexdigest()
@@ -197,7 +197,7 @@ class DataSet:
         if not skip_maf:
             self._compute_maf()
 
-        if getattr(self.cfg, "ld_r2_window_kb", None):
+        if getattr(self.cfg, "ld_r2_dir", None) or getattr(self.cfg, "ld_r2_window_kb", None):
             self._compute_ld_r2()
 
         self._logger.info("Setting up sampling...")
@@ -574,9 +574,20 @@ class DataSet:
         """Build or load the local sparse LD table and attach per-variant LD_SCORE to annotation_df."""
         from .ld_r2 import LDTable, compute_table
 
+        ann = self.genotype.annotation_df
+        explicit_dir = getattr(self.cfg, "ld_r2_dir", None)
+        if explicit_dir:
+            out = Path(explicit_dir)
+            self._logger.info(f"Using precomputed local LD table at {out}")
+            self.ld_r2_dir = out
+            self._ld_table = None
+            scores = LDTable(out).ld_scores
+            if len(scores) > 0:
+                ann["LD_SCORE"] = scores.reindex(ann.index).to_numpy(dtype=np.float32)
+            return
+
         if self._cache_path is None:
             self._setup_cache_path()
-        ann = self.genotype.annotation_df
         window = float(self.cfg.ld_r2_window_kb)
         n = int(self.cfg.ld_r2_n)
         r2_min = float(self.cfg.ld_r2_min)

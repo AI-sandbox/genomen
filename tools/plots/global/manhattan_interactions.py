@@ -691,12 +691,12 @@ def plot_genome_manhattan_diff_with_interactions(
                 color=spec["color"],
             )
 
+    plt.tight_layout(rect=[0, 0, 0.90 if show_colorbar else 1.0, 1])
     if show_colorbar:
         cax = fig.add_axes([0.92, 0.55, 0.015, 0.35])
         cb = plt.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), cax=cax)
         cb.set_label(colorbar_label or f"Interaction ({inter_value_scale})", fontsize=fontsize - 2)
         cb.ax.tick_params(labelsize=fontsize - 3)
-    plt.tight_layout(rect=[0, 0, 0.90 if show_colorbar else 1.0, 1])
     if save:
         plt.savefig(savepath, format=savepath.split(".")[-1], bbox_inches="tight")
     if matplotlib.get_backend().lower() != "agg":

@@ -154,6 +154,13 @@ class DataSetConfig(BaseConfig):
         default=0.01,
         metadata={"help": "Minimum squared correlation r^2 stored in the sparse local LD table."},
     )
+    ld_r2_dir: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Optional path to a precomputed cohort-level LDTable directory "
+            "(skips per-run LD table recomputation when provided)."
+        },
+    )
     sex: Literal["m", "w"] | None = field(
         default=None,
         metadata={"help": "Whether to filter for a specific sex. If None, no filter is set."},

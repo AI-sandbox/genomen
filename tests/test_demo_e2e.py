@@ -174,3 +174,58 @@ def test_demo_end_to_end_pipeline_with_ld_decomposition_and_vid(tmp_path, monkey
     assert (sel_dir / "selection_summary.json").exists()
     assert vid_res["summary"]["adjustment"] == "chi2_poly"
     assert vid_res["summary"]["n_folds"] == 2
+
+
+def test_packed_bed_cache_matches_bed_reader_and_lru():
+    """2-bit packed .bed LRU cache must match bed_reader bit-for-bit across splits and evictions."""
+    from genomen.data.data_set.geno_set import GenoSet, _PackedBedCache
+    from genomen.data.sources.plink_utils import load_bim_data, load_fam_data
+
+    demo_dir = REPO_ROOT / "data" / "demo"
+    fam = load_fam_data(str(demo_dir / "demo.fam"))
+    bim = load_bim_data(str(demo_dir / "demo.bim"))
+    bed_path = str(demo_dir / "demo.bed")
+
+    gs_cached = GenoSet.from_plink(bim.copy(), bed_path, len(fam), len(fam))
+    gs_forked = gs_cached.fork(gs_cached.annotation_df.iloc[:400].copy(), 200)
+    assert gs_forked._packed_cache is gs_cached._packed_cache
+
+    gs_uncached = GenoSet.from_plink(bim.copy(), bed_path, len(fam), len(fam))
+    gs_uncached._packed_cache = None
+
+    rng = np.random.default_rng(7)
+    for n_s, rep in ((1, False), (25, False), (500, False), (600, True)):
+        s = rng.choice(len(fam), size=min(n_s, len(fam)) if not rep else n_s, replace=rep)
+        v = rng.choice(gs_forked.variant_idxs, size=120, replace=False)
+        x_c, ann_c = gs_forked[s, v]
+        x_u, ann_u = gs_uncached[s, v]
+        assert np.array_equal(x_c, x_u)
+        assert ann_c.equals(ann_u)
+
+    # Exercise LRU slot eviction with a small 40-column cap
+    tiny = _PackedBedCache(bed_path, len(fam), cache_mb=1, num_threads=2)
+    tiny.max_cols = 40
+    tiny.slab_cols = 16
+    gs_cached._packed_cache = tiny
+    for _ in range(5):
+        s = rng.choice(len(fam), size=60, replace=False)
+        v = rng.choice(gs_cached.variant_idxs, size=25, replace=False)
+        assert np.array_equal(gs_cached[s, v][0], gs_uncached[s, v][0])
+    assert len(tiny._lru) <= 40
+
+
+def test_hyperparameter_overrides_do_not_collide_with_defaults():
+    """User YAML hyperparameters must override WeakEstimator defaults without duplicate-kwarg errors."""
+    from genomen.model.configs import ModelConfig
+    from genomen.model.weak_estimator import WeakEstimator
+
+    for model_name, cls_flag, hp in (
+        ("catboost", False, {"allow_writing_files": False, "verbose": 0, "iterations": 10}),
+        ("catboost", True, {"allow_writing_files": False, "eval_metric": "AUC", "iterations": 10}),
+        ("lightgbm", False, {"verbose": -1, "n_estimators": 10}),
+        ("xgboost", True, {"verbosity": 0, "eval_metric": "logloss", "n_estimators": 10}),
+        ("linear_l1", False, {"alpha": 0.05, "max_iter": 500}),
+    ):
+        cfg = ModelConfig(model_name=model_name, classification=cls_flag, hyperparameters=hp)
+        est = WeakEstimator(cfg)
+        assert est.get_base_model() is not None

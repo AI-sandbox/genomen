@@ -394,7 +394,7 @@ class GenoEstimator:
         if self.fold_assignment is not None:
             self.fold_assignment.to_parquet(annotation_dir / "fold_assignment.parquet")
 
-    def _precompute_marginal_stats(self, train_data: DataSet, chunk_size: int = 5_000) -> pd.Series:
+    def _precompute_marginal_stats(self, train_data: DataSet, chunk_size: int = 3_000) -> pd.Series:
         """Compute marginal `|corr(g, y)|` and `-ln(p)` (`neglogp`) once across `train_data`."""
         cached = getattr(self, "_marginal_corr", None)
         if cached is not None:
@@ -403,28 +403,63 @@ class GenoEstimator:
         ann = train_data.genotype.annotation_df
         rows = np.asarray(train_data.phenotype.sample_idxs, dtype=np.uint32)
         y = np.asarray(train_data.get_labels(use_resids=self.cfg.use_resids), dtype=np.float64)
+        v_idxs = ann.index.to_numpy(dtype=np.uint32)
+
+        cache_file: Path | None = None
+        if getattr(train_data, "_cache_path", None):
+            import hashlib
+            import struct
+
+            h = hashlib.md5()
+            h.update(rows.tobytes())
+            h.update(v_idxs.tobytes())
+            h.update(np.ascontiguousarray(y[:128], dtype=np.float64).tobytes())
+            h.update(struct.pack("<qdd", len(y), float(y.sum()), float(np.dot(y, y))))
+            cache_file = (
+                Path(train_data._cache_path) / f"marginal_stats_{h.hexdigest()[:16]}.parquet"
+            )
+            if cache_file.exists():
+                try:
+                    mdf = pd.read_parquet(cache_file)
+                    if len(mdf) == len(ann) and np.array_equal(
+                        mdf.index.to_numpy(), ann.index.to_numpy()
+                    ):
+                        ann["neglogp"] = mdf["neglogp"].to_numpy()
+                        self._marginal_corr = pd.Series(mdf["abs_r"].to_numpy(), index=ann.index)
+                        return self._marginal_corr
+                except Exception:
+                    pass
+
         yc = y - y.mean()
         y_norm = float(np.sqrt((yc * yc).sum()))
+        yc_f32 = yc.astype(np.float32)
         n = len(y)
         df_resid = max(n - 2, 1)
 
-        v_idxs = ann.index.to_numpy(dtype=np.uint32)
+        ram_bytes = int(float(getattr(self.train_cfg, "ram_mb", 16_000) or 16_000) * 1024**2)
+        eff_chunk = min(chunk_size, max(500, ram_bytes // max(1, len(rows) * 32)))
         abs_r = np.zeros(len(v_idxs), dtype=np.float64)
-        for s0 in range(0, len(v_idxs), chunk_size):
-            X, _ = train_data.genotype[rows, v_idxs[s0 : s0 + chunk_size]]
-            X = X.astype(np.float32)
-            miss = X == -127
-            if miss.any():
-                cnt = np.maximum((~miss).sum(axis=0), 1).astype(np.float32)
+        for s0 in range(0, len(v_idxs), eff_chunk):
+            X_i8, _ = train_data.genotype[rows, v_idxs[s0 : s0 + eff_chunk]]
+            miss = X_i8 == -127
+            has_miss = bool(miss.any())
+            X = X_i8.astype(np.float32)
+            del X_i8
+            if has_miss:
+                cnt = np.maximum(n - miss.sum(axis=0), 1).astype(np.float32)
                 X[miss] = 0.0
-                mu = X.sum(axis=0) / cnt
-                Xc = X - mu
-                Xc[miss] = 0.0
+                mu = X.sum(axis=0, dtype=np.float64).astype(np.float32) / cnt
+                X -= mu
+                X[miss] = 0.0
             else:
-                Xc = X - X.mean(axis=0, keepdims=True)
-            num = yc.astype(np.float32) @ Xc
-            den = np.sqrt((Xc * Xc).sum(axis=0)) * y_norm
-            abs_r[s0 : s0 + chunk_size] = np.clip(
+                mu = X.mean(axis=0, dtype=np.float64).astype(np.float32)
+                X -= mu
+            del miss
+            num = yc_f32 @ X
+            ss = np.einsum("ij,ij->j", X, X, optimize=True)
+            del X
+            den = np.sqrt(np.maximum(ss, 0.0)) * y_norm
+            abs_r[s0 : s0 + eff_chunk] = np.clip(
                 np.abs(np.where(den > 0, num / np.maximum(den, 1e-12), 0.0)), 0.0, 1.0 - 1e-12
             )
 
@@ -433,6 +468,15 @@ class GenoEstimator:
         neglogp = -stats.f.logsf(f_stat, 1, df_resid)
         neglogp = np.nan_to_num(neglogp, nan=0.0, posinf=700.0, neginf=0.0)
         ann["neglogp"] = neglogp
+        if cache_file is not None:
+            try:
+                tmp_file = cache_file.parent / f".{cache_file.name}.tmp{os.getpid()}"
+                pd.DataFrame({"abs_r": abs_r, "neglogp": neglogp}, index=ann.index).to_parquet(
+                    tmp_file, index=True
+                )
+                os.replace(tmp_file, cache_file)
+            except Exception:
+                pass
         self._marginal_corr = pd.Series(abs_r, index=ann.index)
         return self._marginal_corr
 
@@ -647,9 +691,10 @@ class GenoEstimator:
                     test_data and test_data[:, variant_idxs],
                 )
 
-            if n_folds > 1 and getattr(self.cfg, "parallel_folds", False):
+            if n_folds > 1 and shared_feat:
                 cache = getattr(self, "_fold_group_cache", None)
                 if cache is None or cache[0] != group:
+                    self._fold_group_cache = None
                     cache = (group, _extract())
                     self._fold_group_cache = cache
                 agg_batch, val_batch, background_batch, test_batch = (
@@ -1584,13 +1629,17 @@ class GenoEstimator:
             return None
         w_linear, w_tree = shares
 
-        member_preds = {
-            i: np.asarray(
-                self._weak_estimator_predict(m, data_set, sample_idxs=explain_sample_idxs),
+        member_preds = {}
+        prev_vidx = None
+        prev_batch = None
+        for i, m in nontree_pairs:
+            if prev_vidx is None or not np.array_equal(m.variant_idxs, prev_vidx):
+                prev_vidx = m.variant_idxs
+                prev_batch = data_set[explain_sample_idxs, m.variant_idxs]
+            member_preds[i] = np.asarray(
+                self._weak_estimator_predict(m, data_set, data_batch=prev_batch),
                 dtype=float,
             )
-            for i, m in nontree_pairs
-        }
         linear_pred = np.full(n_rows, np.nan)
         if member_preds:
             lin_df = pd.concat(
@@ -1745,8 +1794,13 @@ class GenoEstimator:
         )
 
         def _tasks():
+            prev_vidx = None
+            prev_batch = None
             for global_i, model in tree_model_pairs:
-                explain_batch = data_set[explain_sample_idxs, model.variant_idxs]
+                if prev_vidx is None or not np.array_equal(model.variant_idxs, prev_vidx):
+                    prev_vidx = model.variant_idxs
+                    prev_batch = data_set[explain_sample_idxs, model.variant_idxs]
+                explain_batch = prev_batch
                 local_sets = None
                 if pair_sets:
                     local_sets = {
@@ -2175,27 +2229,63 @@ class GenoEstimator:
                 if not self.cfg.is_ensemble
                 else self.train_cfg.batch_size
             )
-            total_batches = math.ceil(len(self.model) / step)
-            for i in tqdm(
-                range(0, len(self.model), step),
-                total=total_batches,
+            # Group consecutive estimators that share identical variant_idxs so large DataSets
+            # can be predicted in bounded-memory sample chunks (~1 GiB) with one .bed pass per group.
+            groups: list[tuple[npt.NDArray | None, list[WeakGenoEstimator]]] = []
+            for i in range(0, len(self.model), step):
+                batch_estimators = self.model[i : i + step]
+                first_vidx = batch_estimators[0].variant_idxs
+                shared_vidx = self.cfg.is_ensemble or all(
+                    np.array_equal(we.variant_idxs, first_vidx) for we in batch_estimators[1:]
+                )
+                if shared_vidx:
+                    if (
+                        groups
+                        and groups[-1][0] is not None
+                        and np.array_equal(first_vidx, groups[-1][0])
+                    ):
+                        groups[-1][1].extend(batch_estimators)
+                    else:
+                        groups.append((first_vidx, list(batch_estimators)))
+                else:
+                    groups.append((None, list(batch_estimators)))
+
+            n_samples = len(data_set)
+            all_sample_idxs = data_set.phenotype.sample_idxs
+            ram_mb = float(getattr(self.train_cfg, "ram_mb", None) or 16_000)
+            max_chunk_bytes = max(
+                1024 * 1024 * 1024, min(4 * 1024**3, int(0.25 * ram_mb * 1024**2))
+            )
+            for grp_vidx, grp_estimators in tqdm(
+                groups,
                 desc="Predict (Weak estimators)",
                 leave=False,
             ):
-                batch_estimators = self.model[i : i + step]
-                if self.cfg.is_ensemble:
-                    variant_idxs = batch_estimators[0].variant_idxs
-                    data_batch = data_set[:, variant_idxs]
-                    batch_preds = [
-                        self._weak_estimator_predict(we, data_set, data_batch)
-                        for we in batch_estimators
-                    ]
+                if grp_vidx is not None:
+                    s_chunk = max(1, min(n_samples, max_chunk_bytes // max(1, len(grp_vidx) * 4)))
+                    if s_chunk >= n_samples:
+                        data_batch = data_set[:, grp_vidx]
+                        grp_preds = [
+                            self._weak_estimator_predict(we, data_set, data_batch)
+                            for we in grp_estimators
+                        ]
+                        del data_batch
+                    else:
+                        grp_preds = [np.empty(n_samples, dtype=np.float32) for _ in grp_estimators]
+                        for start in range(0, n_samples, s_chunk):
+                            end = min(n_samples, start + s_chunk)
+                            sub_batch = data_set[all_sample_idxs[start:end], grp_vidx]
+                            for m_i, we in enumerate(grp_estimators):
+                                grp_preds[m_i][start:end] = self._weak_estimator_predict(
+                                    we, data_set, sub_batch
+                                )
+                            del sub_batch
+                    all_preds.extend(grp_preds)
                 else:
                     batch_preds = Parallel(n_jobs=self.train_cfg.n_jobs, batch_size=step)(
-                        delayed(self._weak_estimator_predict)(we, data_set)
-                        for we in batch_estimators
+                        delayed(self._weak_estimator_predict)(we, data_set) for we in grp_estimators
                     )
-                all_preds.extend(batch_preds)
+                    all_preds.extend(batch_preds)
 
             preds = self.aggregator(all_preds)
             per_type_preds = self._compute_per_type_preds(all_preds)
@@ -2244,6 +2334,64 @@ class GenoEstimator:
             chunk_results.append(agg)
         return pd.concat(chunk_results, axis=1)
 
+    def _aggregate_local_shap_arrays(
+        self,
+        local_shaps: List[npt.NDArray],
+        model_vidxs: List[npt.NDArray],
+        sample_idxs: npt.NDArray,
+        n_estimators: int,
+        filter_mask: npt.NDArray | None = None,
+        est_idxs: List[int] | None = None,
+    ) -> pd.DataFrame:
+        if est_idxs is None:
+            est_idxs = list(range(len(local_shaps)))
+        kept = (
+            np.ones(n_estimators, dtype=bool)
+            if filter_mask is None
+            else np.asarray(filter_mask, dtype=bool)
+        )
+        strat = self.aggregator.cfg.agg_strat
+        if strat in ("mean", "loss-weighted-average"):
+            w_all = (
+                np.ones(n_estimators, dtype=np.float64)
+                if strat == "mean"
+                else np.asarray(self.aggregator.agg_weights, dtype=np.float64)
+            )
+            w_kept = np.where(kept, w_all, 0.0)
+            denom = float(w_kept.sum())
+            if denom == 0.0:
+                denom = 1.0
+            active = [k for k, e_i in enumerate(est_idxs) if kept[e_i]]
+            u_vidx = (
+                np.unique(np.concatenate([np.asarray(model_vidxs[k]) for k in active]))
+                if active
+                else np.unique(np.concatenate([np.asarray(v) for v in model_vidxs]))
+            )
+            acc = np.zeros((len(sample_idxs), len(u_vidx)), dtype=np.float64)
+            prev_v = None
+            prev_pos = None
+            for k in active:
+                e_i = est_idxs[k]
+                w_e = float(w_kept[e_i])
+                if w_e == 0.0:
+                    continue
+                v_k = np.asarray(model_vidxs[k])
+                if prev_v is None or not np.array_equal(v_k, prev_v):
+                    prev_v = v_k
+                    prev_pos = np.searchsorted(u_vidx, v_k)
+                vals = np.nan_to_num(np.asarray(local_shaps[k], dtype=np.float64), nan=0.0)
+                acc[:, prev_pos] += (w_e / denom) * vals
+            return pd.DataFrame(acc, index=sample_idxs, columns=u_vidx.astype(str))
+
+        shap_dfs = []
+        for k, e_i in enumerate(est_idxs):
+            df = pd.DataFrame(local_shaps[k], index=sample_idxs, columns=model_vidxs[k].astype(str))
+            df["estimator_idx"] = e_i
+            shap_dfs.append(df)
+        return self._aggregate_local_shap_chunks(
+            shap_dfs, n_estimators, 2_000, filter_mask=filter_mask
+        )
+
     def compute_local_shap(
         self,
         data_set: DataSet,
@@ -2266,24 +2414,35 @@ class GenoEstimator:
         iids = data_set.phenotype.annotation_df.loc[sample_idxs, "iid"].values
         models = self.model if isinstance(self.model, list) else [self.model]
 
-        all_shap_dfs = []
+        local_shaps = []
+        model_vidxs = []
         model_types = []
-        for idx, model in enumerate(models):
-            background_batch = data_set[background_sample_idxs, model.variant_idxs]
-            explain_batch = data_set[sample_idxs, model.variant_idxs]
+        prev_vidx = None
+        prev_bg = None
+        prev_exp = None
+        for model in models:
+            if prev_vidx is None or not np.array_equal(model.variant_idxs, prev_vidx):
+                prev_vidx = model.variant_idxs
+                prev_bg = data_set[background_sample_idxs, model.variant_idxs]
+                prev_exp = data_set[sample_idxs, model.variant_idxs]
             local_shap = model.compute_shap_values(
-                explain_batch,
+                prev_exp,
                 use_resids=self.cfg.use_resids,
                 type="local",
-                background=background_batch,
+                background=prev_bg,
             )
-            shap_df = pd.DataFrame(local_shap, index=sample_idxs, columns=model.variant_idxs)
-            shap_df["estimator_idx"] = idx
-            all_shap_dfs.append(shap_df)
+            local_shaps.append(local_shap)
+            model_vidxs.append(model.variant_idxs)
             model_types.append(model.cfg.model_type)
 
         n_estimators = len(models)
-        agg_df = self._aggregate_local_shap_chunks(all_shap_dfs, n_estimators, chunk_size)
+        agg_df = self._aggregate_local_shap_arrays(
+            local_shaps,
+            model_vidxs,
+            sample_idxs,
+            n_estimators,
+            filter_mask=self.aggregator.filter_mask,
+        )
         agg_df["iid"] = iids
         result = {"all": agg_df}
 
@@ -2302,9 +2461,13 @@ class GenoEstimator:
                     if self.aggregator.filter_mask is not None
                     else type_mask
                 )
-                group_dfs = [all_shap_dfs[i] for i in group_idxs]
-                group_df = self._aggregate_local_shap_chunks(
-                    group_dfs, n_estimators, chunk_size, filter_mask=group_filter_mask
+                group_df = self._aggregate_local_shap_arrays(
+                    [local_shaps[i] for i in group_idxs],
+                    [model_vidxs[i] for i in group_idxs],
+                    sample_idxs,
+                    n_estimators,
+                    filter_mask=group_filter_mask,
+                    est_idxs=group_idxs,
                 )
                 group_df["iid"] = iids
                 result[group_name] = group_df

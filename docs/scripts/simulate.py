@@ -32,9 +32,9 @@ def main(
     overlap_add_epi: float = 1.0,
     interaction_order: int = 2,
     max_interactions_per_snp: int = 2,
-    add_prior: Literal["uniform", "ldak", "bayesr"] = "uniform",
-    pair_placement: Literal["random", "trans", "cis"] = "random",
-    epi_coding: Literal["product", "dominance", "x_dom"] = "product",
+    add_prior: Literal["normal", "realistic"] = "normal",
+    pair_placement: str = "random",
+    epi_coding: Literal["centered", "raw"] = "centered",
     seed: int = 0,
     epi_both_add: bool = True,
     require_diff_block: bool = False,
@@ -52,6 +52,7 @@ def main(
 
     logger.info("Initiate data set...")
     dataset = DataSet()
+    n_samples = min(int(n_samples), len(dataset))
 
     logger.info("Simulating phenotype...")
     train_set, val_set, test_set, sim_meta = simulate(
@@ -80,6 +81,7 @@ def main(
     train_cfg = utils.init_class(
         cls=TrainConfig,
         classification=train_set.cfg.classification,
+        scorer="rocauc" if task == "cls" else "r2",
         seed=seed,
         compute_shap=compute_shap or select_interactions,
     )

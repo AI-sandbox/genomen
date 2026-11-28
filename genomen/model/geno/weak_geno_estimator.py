@@ -183,9 +183,19 @@ class WeakGenoEstimator(WeakEstimator):
         X_bg = background.X if background is not None else X_explain
 
         if self.cfg.model_type == "linear":
-            masker = shap.maskers.Independent(X_bg, max_samples=len(X_bg))
-            explainer = shap.LinearExplainer(self.model, masker=masker)
-            shap_values = explainer.shap_values(X_explain)
+            if hasattr(self.model, "coef_"):
+                coef = self.model.coef_
+                if hasattr(coef, "_owner"):
+                    coef = coef._owner.get()
+                elif hasattr(coef, "values"):
+                    coef = coef.values
+                coef_arr = np.asarray(coef, dtype=np.float64).reshape(1, -1)
+                mu_bg = np.mean(X_bg, axis=0, keepdims=True, dtype=np.float64)
+                shap_values = (X_explain.astype(np.float64, copy=False) - mu_bg) * coef_arr
+            else:
+                masker = shap.maskers.Independent(X_bg, max_samples=len(X_bg))
+                explainer = shap.LinearExplainer(self.model, masker=masker)
+                shap_values = explainer.shap_values(X_explain)
         elif self.cfg.model_name in ("lightgbm", "xgboost", "catboost"):
             explainer = shap.TreeExplainer(
                 self.model,

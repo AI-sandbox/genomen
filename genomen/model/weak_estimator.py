@@ -52,26 +52,20 @@ class WeakEstimator:
                 "sgd_elasticnet": "elasticnet",
             }
             penalty = penalty_map[self.cfg.model_name]
+            hp.setdefault("penalty", penalty)
+            hp.setdefault("random_state", self.cfg.seed)
             if self.cfg.classification:
                 from sklearn.linear_model import SGDClassifier
 
-                model = SGDClassifier(
-                    loss="log_loss",
-                    penalty=penalty,
-                    random_state=self.cfg.seed,
-                    n_jobs=self.cfg.n_jobs,
-                    class_weight="balanced" if self.cfg.balance_classes else None,
-                    **hp,
-                )
+                hp.setdefault("loss", "log_loss")
+                hp.setdefault("n_jobs", self.cfg.n_jobs)
+                hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
+                model = SGDClassifier(**hp)
             else:
                 from sklearn.linear_model import SGDRegressor
 
-                model = SGDRegressor(
-                    loss="squared_error",
-                    penalty=penalty,
-                    random_state=self.cfg.seed,
-                    **hp,
-                )
+                hp.setdefault("loss", "squared_error")
+                model = SGDRegressor(**hp)
         elif self.cfg.model_name == "linear":
             if self.cfg.backend == "gpu":
                 try:
@@ -93,14 +87,12 @@ class WeakEstimator:
                     from sklearn.linear_model import LinearRegression
 
             if self.cfg.classification:
-                model = LogisticRegression(
-                    penalty=None,
-                    random_state=self.cfg.seed,
-                    n_jobs=self.cfg.n_jobs,
-                    class_weight="balanced" if self.cfg.balance_classes else None,
-                    max_iter=4000,
-                    **hp,
-                )
+                hp.setdefault("penalty", None)
+                hp.setdefault("random_state", self.cfg.seed)
+                hp.setdefault("n_jobs", self.cfg.n_jobs)
+                hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
+                hp.setdefault("max_iter", 4000)
+                model = LogisticRegression(**hp)
             else:
                 model = LinearRegression(**hp)
         elif self.cfg.model_name == "linear_l1":
@@ -128,20 +120,19 @@ class WeakEstimator:
                     hp["C"] = 1.0 / hp["alpha"] if hp["alpha"] > 0 else 1e6
                     del hp["alpha"]
                 solver = hp.pop("solver", "liblinear")
-                model = LogisticRegression(
-                    penalty="l1",
-                    solver=solver,
-                    random_state=self.cfg.seed,
-                    n_jobs=1 if solver == "liblinear" else self.cfg.n_jobs,
-                    class_weight="balanced" if self.cfg.balance_classes else None,
-                    max_iter=4000,
-                    **hp,
-                )
+                hp.setdefault("penalty", "l1")
+                hp.setdefault("random_state", self.cfg.seed)
+                hp.setdefault("n_jobs", 1 if solver == "liblinear" else self.cfg.n_jobs)
+                hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
+                hp.setdefault("max_iter", 4000)
+                model = LogisticRegression(solver=solver, **hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
-                model = Lasso(random_state=self.cfg.seed, max_iter=4000, **hp)
+                hp.setdefault("random_state", self.cfg.seed)
+                hp.setdefault("max_iter", 4000)
+                model = Lasso(**hp)
         elif self.cfg.model_name in ("linear_l2", "ridge"):
             if self.cfg.backend == "gpu":
                 try:
@@ -166,19 +157,19 @@ class WeakEstimator:
                 if ("alpha" in hp) and ("C" not in hp):
                     hp["C"] = 1.0 / hp["alpha"] if hp["alpha"] > 0 else 1e6
                     del hp["alpha"]
-                model = LogisticRegression(
-                    penalty="l2",
-                    random_state=self.cfg.seed,
-                    n_jobs=self.cfg.n_jobs,
-                    class_weight="balanced" if self.cfg.balance_classes else None,
-                    max_iter=4000,
-                    **hp,
-                )
+                hp.setdefault("penalty", "l2")
+                hp.setdefault("random_state", self.cfg.seed)
+                hp.setdefault("n_jobs", self.cfg.n_jobs)
+                hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
+                hp.setdefault("max_iter", 4000)
+                model = LogisticRegression(**hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
-                model = Ridge(random_state=self.cfg.seed, max_iter=4000, **hp)
+                hp.setdefault("random_state", self.cfg.seed)
+                hp.setdefault("max_iter", 4000)
+                model = Ridge(**hp)
         elif self.cfg.model_name == "elasticnet":
             if self.cfg.backend == "gpu":
                 try:
@@ -204,20 +195,20 @@ class WeakEstimator:
                     hp["C"] = 1.0 / hp["alpha"] if hp["alpha"] > 0 else 1e6
                     del hp["alpha"]
                 hp.setdefault("l1_ratio", 0.5)
-                model = LogisticRegression(
-                    penalty="elasticnet",
-                    solver="saga",
-                    random_state=self.cfg.seed,
-                    n_jobs=self.cfg.n_jobs,
-                    class_weight="balanced" if self.cfg.balance_classes else None,
-                    max_iter=4000,
-                    **hp,
-                )
+                hp.setdefault("penalty", "elasticnet")
+                hp.setdefault("solver", "saga")
+                hp.setdefault("random_state", self.cfg.seed)
+                hp.setdefault("n_jobs", self.cfg.n_jobs)
+                hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
+                hp.setdefault("max_iter", 4000)
+                model = LogisticRegression(**hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
-                model = ElasticNet(random_state=self.cfg.seed, max_iter=4000, **hp)
+                hp.setdefault("random_state", self.cfg.seed)
+                hp.setdefault("max_iter", 4000)
+                model = ElasticNet(**hp)
         elif self.cfg.model_name == "bayesian":
             if self.cfg.backend == "gpu":
                 try:
@@ -248,32 +239,22 @@ class WeakEstimator:
     def _init_nonlinear_model(self) -> None:
         hp = dict(self.cfg.hyperparameters or {})
         if self.cfg.model_name == "lightgbm":
-            lgb_verbose = hp.pop("verbose", -1)
+            hp.setdefault("random_state", self.cfg.seed)
+            hp.setdefault("device_type", "gpu" if self.cfg.backend == "gpu" else "cpu")
+            hp.setdefault("verbose", -1)
+            hp.setdefault("n_jobs", self.cfg.n_jobs)
             if self.cfg.classification:
                 from lightgbm import LGBMClassifier
 
-                model = LGBMClassifier(
-                    random_state=self.cfg.seed,
-                    device_type="gpu" if self.cfg.backend == "gpu" else "cpu",
-                    verbose=lgb_verbose,
-                    n_jobs=self.cfg.n_jobs,
-                    objective="binary",
-                    class_weight="balanced" if self.cfg.balance_classes else None,
-                    metric="auc",
-                    **hp,
-                )
+                hp.setdefault("objective", "binary")
+                hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
+                hp.setdefault("metric", "auc")
+                model = LGBMClassifier(**hp)
             else:
                 from lightgbm import LGBMRegressor
 
-                model = LGBMRegressor(
-                    random_state=self.cfg.seed,
-                    device_type="gpu" if self.cfg.backend == "gpu" else "cpu",
-                    verbose=lgb_verbose,
-                    n_jobs=self.cfg.n_jobs,
-                    **hp,
-                )
+                model = LGBMRegressor(**hp)
         elif self.cfg.model_name == "catboost":
-            cb_verbose = hp.pop("verbose", 0)
             if self.cfg.classification:
                 from catboost import CatBoostClassifier
             else:
@@ -287,26 +268,20 @@ class WeakEstimator:
             es_rounds = getattr(self.cfg, "early_stopping_rounds", None)
             if es_rounds is not None and es_rounds > 0:
                 hp.setdefault("early_stopping_rounds", int(es_rounds))
+            hp.setdefault("thread_count", self.cfg.n_jobs)
+            hp.setdefault("verbose", 0)
+            hp.setdefault("allow_writing_files", False)
             if self.cfg.classification:
-                model = CatBoostClassifier(
-                    thread_count=self.cfg.n_jobs,
-                    loss_function="Logloss",
-                    eval_metric="AUC",
-                    verbose=cb_verbose,
-                    auto_class_weights="Balanced" if self.cfg.balance_classes else None,
-                    allow_writing_files=False,
-                    **hp,
+                hp.setdefault("loss_function", "Logloss")
+                hp.setdefault("eval_metric", "AUC")
+                hp.setdefault(
+                    "auto_class_weights", "Balanced" if self.cfg.balance_classes else None
                 )
+                model = CatBoostClassifier(**hp)
             else:
-                model = CatBoostRegressor(
-                    thread_count=self.cfg.n_jobs,
-                    loss_function="RMSE",
-                    verbose=cb_verbose,
-                    allow_writing_files=False,
-                    **hp,
-                )
+                hp.setdefault("loss_function", "RMSE")
+                model = CatBoostRegressor(**hp)
         elif self.cfg.model_name == "xgboost":
-            xgb_verbosity = hp.pop("verbosity", 0)
             if self.cfg.classification:
                 from xgboost import XGBClassifier
             else:
@@ -319,41 +294,28 @@ class WeakEstimator:
                 hp["seed"] = self.cfg.seed
             xgb_es_rounds = getattr(self.cfg, "early_stopping_rounds", None)
             xgb_es_rounds = 100 if xgb_es_rounds is None else (int(xgb_es_rounds) or None)
+            hp.setdefault("n_jobs", self.cfg.n_jobs)
+            hp.setdefault("early_stopping_rounds", xgb_es_rounds)
+            hp.setdefault("verbosity", 0)
             if self.cfg.classification:
-                model = XGBClassifier(
-                    objective="binary:logistic",
-                    n_jobs=self.cfg.n_jobs,
-                    eval_metric="auc",
-                    early_stopping_rounds=xgb_es_rounds,
-                    verbosity=xgb_verbosity,
-                    **hp,
-                )
+                hp.setdefault("objective", "binary:logistic")
+                hp.setdefault("eval_metric", "auc")
+                model = XGBClassifier(**hp)
             else:
-                model = XGBRegressor(
-                    objective="reg:squarederror",
-                    n_jobs=self.cfg.n_jobs,
-                    early_stopping_rounds=xgb_es_rounds,
-                    verbosity=xgb_verbosity,
-                    **hp,
-                )
+                hp.setdefault("objective", "reg:squarederror")
+                model = XGBRegressor(**hp)
         elif self.cfg.model_name == "random_forest":
+            hp.setdefault("random_state", self.cfg.seed)
+            hp.setdefault("n_jobs", self.cfg.n_jobs)
             if self.cfg.classification:
                 from sklearn.ensemble import RandomForestClassifier
 
-                model = RandomForestClassifier(
-                    random_state=self.cfg.seed,
-                    n_jobs=self.cfg.n_jobs,
-                    class_weight="balanced" if self.cfg.balance_classes else None,
-                    **hp,
-                )
+                hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
+                model = RandomForestClassifier(**hp)
             else:
                 from sklearn.ensemble import RandomForestRegressor
 
-                model = RandomForestRegressor(
-                    random_state=self.cfg.seed,
-                    n_jobs=self.cfg.n_jobs,
-                    **hp,
-                )
+                model = RandomForestRegressor(**hp)
         else:
             raise ValueError(f"Non-linear model {self.cfg.model_name} is not supported.")
 
