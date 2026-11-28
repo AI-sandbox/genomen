@@ -497,6 +497,14 @@ class GenoEstimator:
         self._fold_ids = pd.Series(folds, index=idx, name="fold")
         return self._fold_ids
 
+    def _clump_sampling(self, group: int, score: npt.NDArray) -> dict:
+        if getattr(self.cfg, "clump_select", "sample") != "sample":
+            return {}
+        return {
+            "weights": np.clip(np.asarray(score, dtype=np.float64), 0.0, None),
+            "seed": int(self.train_cfg.seed) + 7_901 * (int(group) + 1),
+        }
+
     def _clump_selection(
         self,
         train_data: DataSet,
@@ -505,21 +513,42 @@ class GenoEstimator:
         order: npt.NDArray,
         k: int,
         r2_thr: float,
+        weights: npt.NDArray | None = None,
+        seed: int = 0,
     ) -> npt.NDArray:
-        """Greedy LD clumping in decreasing association order (`order`) using `train_data.ld_table`."""
+        """LD clumping in decreasing association order (`order`) using `train_data.ld_table`.
+
+        When `weights` is given (`clump_select='sample'`), each unremoved candidate opens an LD
+        cluster (itself + its unremoved partners at `r^2 >= r2_thr`), draws one representative
+        with probability proportional to `weights`, and excludes both the cluster and all LD
+        partners of the sampled representative. Without `weights` (`clump_select='top'`), the
+        lead candidate itself is kept.
+        """
         ptr, dst, _ = train_data.ld_table.neighbors(variant_idxs, r2_thr)
         n = len(variant_idxs)
         removed = np.zeros(n, dtype=bool)
         kept = []
         skipped = 0
+        n_swapped = 0
+        rng = np.random.default_rng(seed) if weights is not None else None
         for t in order:
             if removed[t]:
                 skipped += 1
                 continue
-            kept.append(int(t))
+            c = int(t)
+            if rng is not None:
+                nb = dst[ptr[t] : ptr[t + 1]]
+                cluster = np.r_[c, nb[~removed[nb]]]
+                w = weights[cluster]
+                if len(cluster) > 1 and w.sum() > 0:
+                    c = int(cluster[rng.choice(len(cluster), p=w / w.sum())])
+                    n_swapped += int(c != t)
+                removed[cluster] = True
+                removed[c] = True
+            kept.append(c)
             if len(kept) == k:
                 break
-            removed[dst[ptr[t] : ptr[t + 1]]] = True
+            removed[dst[ptr[c] : ptr[c + 1]]] = True
         kept_arr = np.asarray(kept, dtype=np.int64)
         dropped_top_k = int(len(np.setdiff1d(order[:k], kept_arr)))
         stats_dict = {
@@ -530,6 +559,8 @@ class GenoEstimator:
             "n_dropped_from_top_k": dropped_top_k,
             "n_ld_pairs": int(len(dst) // 2),
             "r2": float(r2_thr),
+            "select": "sample" if weights is not None else "top",
+            "n_representative_not_lead": int(n_swapped),
         }
         if not hasattr(self, "clump_stats"):
             self.clump_stats = {}
@@ -551,7 +582,15 @@ class GenoEstimator:
         order = np.argsort(-score, kind="stable")
         clump_r2 = getattr(self.cfg, "clump_r2", None)
         if clump_r2:
-            keep = self._clump_selection(train_data, group, variant_idxs, order, k, float(clump_r2))
+            keep = self._clump_selection(
+                train_data,
+                group,
+                variant_idxs,
+                order,
+                k,
+                float(clump_r2),
+                **self._clump_sampling(group, score),
+            )
         else:
             keep = np.sort(variant_idxs[order[:k]])
         self._group_feature_cache = (group, keep)

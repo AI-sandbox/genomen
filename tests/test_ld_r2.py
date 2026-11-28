@@ -114,3 +114,58 @@ def test_ld_r2_chrx_within_sex_centering(tmp_path):
     )
     tbl = LDTable(out_sex)
     assert float(tbl.r2(np.array([0]), np.array([1]))[0]) < 0.02
+
+
+def test_clump_selection_sampled_representative_and_top(tmp_path):
+    """clump_select='sample' (default) samples LD cluster tags across estimators while keeping r^2 < r2_thr."""
+    from types import SimpleNamespace
+
+    from genomen.model.configs import GenoConfig, TrainConfig
+    from genomen.model.geno.geno_estimator import GenoEstimator
+
+    rng = np.random.default_rng(11)
+    n = 400
+    g_base = rng.binomial(2, 0.35, size=n).astype(np.float32)
+    # Variants 0, 1, 2 are strong LD partners (r^2 ~ 0.9); variant 3 is independent
+    g1 = g_base.copy()
+    g1[:6] = 2.0 - g1[:6]
+    g2 = g_base.copy()
+    g2[6:12] = 2.0 - g2[6:12]
+    g3 = rng.binomial(2, 0.4, size=n).astype(np.float32)
+    G = np.column_stack([g_base, g1, g2, g3])
+    bed_path, ann = _make_bed(tmp_path, G, chrs=["1"] * 4, pos=[10_000, 20_000, 30_000, 800_000])
+    out_dir = tmp_path / "ld_clump"
+    compute_table(
+        bed=bed_path, rows=np.arange(n), variants=ann, out_dir=out_dir, window_kb=500, n_jobs=1
+    )
+    tbl = LDTable(out_dir)
+    dummy_ds = SimpleNamespace(ld_table=tbl)
+
+    vidx = np.array([0, 1, 2, 3], dtype=np.int64)
+    score = np.array([0.30, 0.28, 0.26, 0.15])
+    order = np.argsort(-score, kind="stable")
+
+    # Default clump_select == 'sample' draws diverse representatives across estimator groups
+    est = GenoEstimator(GenoConfig(clump_r2=0.5))
+    est.train_cfg = TrainConfig(classification=False, seed=42)
+    assert est.cfg.clump_select == "sample"
+    chosen_tags = set()
+    for g in range(20):
+        kept = est._clump_selection(
+            dummy_ds, g, vidx, order, k=2, r2_thr=0.5, **est._clump_sampling(g, score)
+        )
+        assert len(kept) == 2
+        assert 3 in kept
+        # No retained pair inside an estimator may have r^2 >= 0.5
+        vi_p, _, _ = tbl.pairs_among(kept, r2_min=0.5)
+        assert len(vi_p) == 0
+        chosen_tags.update(set(kept.tolist()) - {3})
+    assert len(chosen_tags) > 1  # Multiple LD tags sampled across estimators!
+
+    # clump_select == 'top' always picks lead variant 0
+    est_top = GenoEstimator(GenoConfig(clump_r2=0.5, clump_select="top"))
+    est_top.train_cfg = TrainConfig(classification=False, seed=42)
+    kept_top = est_top._clump_selection(
+        dummy_ds, 0, vidx, order, k=2, r2_thr=0.5, **est_top._clump_sampling(0, score)
+    )
+    assert kept_top.tolist() == [0, 3]

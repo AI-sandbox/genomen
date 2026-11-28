@@ -260,8 +260,19 @@ class GenoConfig:
     clump_r2: Optional[float] = field(
         default=None,
         metadata={
-            "help": "Greedy intra-estimator LD clumping threshold (e.g. 0.5) using DataSet.ld_table so variants "
+            "help": "Intra-estimator LD clumping threshold (e.g. 0.5) using DataSet.ld_table so variants "
             "within one estimator are not in strong LD."
+        },
+    )
+    clump_select: Literal["sample", "top"] = field(
+        default="sample",
+        metadata={
+            "help": "Representative selection per LD cluster during clump_r2 clumping: "
+            "'sample' (default) forms a cluster of the next remaining candidate and its remaining "
+            "LD partners (r^2 >= clump_r2), samples one representative proportional to marginal "
+            "association |corr| (seeded per estimator so estimators tag loci with different SNPs), "
+            "and excludes both the cluster and the representative's LD partners; "
+            "'top' always keeps the strongest lead variant."
         },
     )
     member_seeds: bool = field(
