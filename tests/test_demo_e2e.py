@@ -172,7 +172,7 @@ def test_demo_end_to_end_pipeline_with_ld_decomposition_and_vid(tmp_path, monkey
     vid_res = model.select_interactions(out_dir=sel_dir)
     assert (sel_dir / "pairs_all.parquet").exists()
     assert (sel_dir / "selection_summary.json").exists()
-    assert vid_res["summary"]["adjustment"] == "chi2_poly"
+    assert vid_res["summary"]["adjustment"] == "chi2"
     assert vid_res["summary"]["n_folds"] == 2
 
 

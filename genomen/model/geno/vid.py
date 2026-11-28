@@ -1,7 +1,7 @@
 """Variant Interaction Discovery (vID): Strube fold & LD-pooled cross-estimator testing.
 
 Implements the four-stage vID calibration pipeline for tree-ensemble SHAP interactions:
-1. Per-fold cubic marginal chi-square adjustment (`chi2_poly`) with robust median/MAD z-scores.
+1. Per-fold marginal chi-square adjustment (`chi2` default, or `chi2_poly`) with robust median/MAD z-scores.
 2. Within-estimator fold Strube aggregation accounting for training-sample overlap (`rho_fold`).
 3. Cross-estimator LD-aware Strube pooling over panel-eligible estimators (`E_ij`, `rho_est`).
 4. LD-based cis/trans track routing (`r^2 > cis_r2`), Benjamini-Hochberg FDR, and LD clumping.
@@ -81,6 +81,42 @@ def snp_chi2(ann: pd.DataFrame, sumstats: str | Path | None = None) -> pd.Series
     raise ValueError("No external sumstats given and no 'neglogp' column found in annotation_df.")
 
 
+def adjust_chi2(
+    tbl: pd.DataFrame,
+    chi2: pd.Series,
+    *,
+    stat_col: str = "stat",
+) -> pd.DataFrame:
+    """Fit the default `chi2` log((chi2_i + 1)(chi2_j + 1)) null model and add robust `z` and `p`."""
+    out = tbl.copy()
+    s = out[stat_col].to_numpy(dtype=np.float64)
+    ok = np.isfinite(s) & (s > 0.0)
+    y = np.full(len(out), np.nan, dtype=np.float64)
+    y[ok] = np.log(s[ok] + EPS)
+
+    vi = out["variant_i"].to_numpy()
+    vj = out["variant_j"].to_numpy()
+    ci = chi2.reindex(vi).fillna(0.0).to_numpy(dtype=np.float64)
+    cj = chi2.reindex(vj).fillna(0.0).to_numpy(dtype=np.float64)
+    lchi = np.log(ci + 1.0) + np.log(cj + 1.0)
+
+    resid = np.full(len(out), np.nan, dtype=np.float64)
+    good = ok & np.isfinite(lchi)
+    n_good = int(good.sum())
+    if n_good >= 3:
+        coef = _ols_with_intercept(lchi[good].reshape(-1, 1), y[good])
+        resid[good] = y[good] - (coef[0] + coef[1] * lchi[good])
+    elif n_good > 0:
+        resid[good] = y[good] - float(np.nanmean(y[good]))
+
+    z = np.full(len(out), np.nan, dtype=np.float64)
+    if n_good > 0:
+        z[good] = _robust_z(resid[good])
+    out["z"] = z
+    out["p"] = stats.norm.sf(z)
+    return out
+
+
 def adjust_chi2_poly(
     tbl: pd.DataFrame,
     chi2: pd.Series,
@@ -133,9 +169,13 @@ def fold_combine_strube(
     n_folds: int,
     n_names: int,
     chi2: pd.Series,
+    adjustment: Literal["chi2", "chi2_poly"] = "chi2",
     stat_col: str = "interact_values_rms",
 ) -> tuple[pd.DataFrame, dict[int, float]]:
-    """Compute per-(estimator, fold) `chi2_poly` z-scores and combine folds via Strube."""
+    """Compute per-(estimator, fold) adjusted z-scores (`chi2` or `chi2_poly`) and combine folds via Strube."""
+    if adjustment not in ("chi2", "chi2_poly"):
+        raise ValueError(f"adjustment must be 'chi2' or 'chi2_poly', got {adjustment!r}")
+    adjust_fn = adjust_chi2 if adjustment == "chi2" else adjust_chi2_poly
     K = max(int(n_folds), 1)
     n_names = max(int(n_names), 1)
 
@@ -163,7 +203,7 @@ def fold_combine_strube(
     fold_frames = []
     for (est_id, fold_id), grp in work.groupby(["est", "fold"], sort=True):
         agg = grp.groupby(["variant_i", "variant_j"], as_index=False)["stat"].mean()
-        adj = adjust_chi2_poly(agg, chi2, stat_col="stat")
+        adj = adjust_fn(agg, chi2, stat_col="stat")
         fold_frames.append(
             adj[["variant_i", "variant_j", "z"]].assign(est=int(est_id), fold=int(fold_id))
         )
@@ -647,6 +687,7 @@ def select_interactions_from_tables(
     n_folds: int = 1,
     n_names: int = 1,
     sumstats: str | Path | None = None,
+    adjustment: Literal["chi2", "chi2_poly"] = "chi2",
     fdr: float = 0.1,
     ld_r2_tag: float = 0.5,
     cis_r2: float = 0.01,
@@ -658,6 +699,8 @@ def select_interactions_from_tables(
     out_dir: str | Path | None = None,
 ) -> dict:
     """Run the complete Strube + LD-pooled vID interaction discovery pipeline on in-memory tables."""
+    if adjustment not in ("chi2", "chi2_poly"):
+        raise ValueError(f"adjustment must be 'chi2' or 'chi2_poly', got {adjustment!r}")
     if bh_scope not in ("track", "all"):
         raise ValueError(f"bh_scope must be 'track' or 'all', got {bh_scope!r}")
 
@@ -670,6 +713,7 @@ def select_interactions_from_tables(
         n_folds=n_folds,
         n_names=n_names,
         chi2=chi2,
+        adjustment=adjustment,
     )
     pooled, rho_est, ld_pool_info = pool_estimators_ld(
         fold_tbl,
@@ -704,7 +748,7 @@ def select_interactions_from_tables(
         ]
         empty_df = pd.DataFrame(columns=empty_cols)
         summary = {
-            "adjustment": "chi2_poly",
+            "adjustment": adjustment,
             "n_folds": int(max(n_folds, 1)),
             "rho_fold": rho_fold,
             "rho_est": 0.0,
@@ -789,7 +833,7 @@ def select_interactions_from_tables(
     ).head(int(top_k_columns))
 
     summary = {
-        "adjustment": "chi2_poly",
+        "adjustment": adjustment,
         "n_folds": int(max(n_folds, 1)),
         "rho_fold": {str(k): float(v) for k, v in rho_fold.items()},
         "rho_est": float(rho_est),
@@ -876,6 +920,7 @@ def select_interactions(
     ld_dir: str | Path,
     *,
     sumstats: str | Path | None = None,
+    adjustment: Literal["chi2", "chi2_poly"] = "chi2",
     fdr: float = 0.1,
     ld_r2_tag: float = 0.5,
     cis_r2: float = 0.01,
@@ -917,6 +962,7 @@ def select_interactions(
         n_folds=n_folds,
         n_names=n_names,
         sumstats=sumstats,
+        adjustment=adjustment,
         fdr=fdr,
         ld_r2_tag=ld_r2_tag,
         cis_r2=cis_r2,

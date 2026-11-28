@@ -4,6 +4,7 @@ from bed_reader import to_bed
 
 from genomen.data.data_set.ld_r2 import LDTable, compute_table
 from genomen.model.geno.vid import (
+    adjust_chi2,
     adjust_chi2_poly,
     chi2_from_neglogp,
     clump_pairs_ld,
@@ -81,6 +82,26 @@ def test_chi2_from_neglogp_extreme_tail():
     assert c.iloc[0] == 0.0
     assert np.all(np.isfinite(c.to_numpy()))
     assert np.all(np.diff(c.to_numpy()) > 0.0)
+
+
+def test_adjust_chi2_default_removes_log_chi2_product_inflation():
+    rng = np.random.default_rng(3)
+    n_snps = 80
+    chi2 = pd.Series(np.exp(rng.uniform(0.0, 6.0, size=n_snps)), index=np.arange(n_snps))
+    pairs = [(i, j) for i in range(35) for j in range(i + 1, 35)]
+    vi = np.array([p[0] for p in pairs])
+    vj = np.array([p[1] for p in pairs])
+    ci = chi2.reindex(vi).to_numpy()
+    cj = chi2.reindex(vj).to_numpy()
+    lchi = np.log((ci + 1.0) * (cj + 1.0))
+
+    log_stat = -5.0 + 0.45 * lchi + rng.normal(scale=0.15, size=len(pairs))
+    log_stat[0] += 3.0  # genuine epistatic pair!
+
+    tbl = pd.DataFrame({"variant_i": vi, "variant_j": vj, "stat": np.exp(log_stat)})
+    out = adjust_chi2(tbl, chi2, stat_col="stat")
+    assert out.loc[0, "z"] > 12.0
+    assert np.percentile(np.abs(out.loc[1:, "z"]), 99) < 3.5
 
 
 def test_adjust_chi2_poly_removes_cubic_hub_inflation():
