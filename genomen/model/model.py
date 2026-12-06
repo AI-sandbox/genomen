@@ -356,3 +356,76 @@ class GenomenModel:
     @classmethod
     def load(cls, path: str) -> "GenomenModel":
         return joblib.load(path)
+
+    @classmethod
+    def merge_shards(cls, shards: list["GenomenModel"]) -> "GenomenModel":
+        """Merge independently fitted `estimator_range` shards into one unified `GenomenModel`.
+
+        Shards fitted with disjoint `GenoConfig.estimator_range = (start, end)` slices share
+        identical covariate models, seeds, and fold partitions; merging reassembles the full
+        ensemble, recalibrates the aggregator, and offsets `member_interactions` / `member_variants`
+        indices to match a single serial fit bit-for-bit.
+        """
+        if not shards:
+            raise ValueError("merge_shards requires at least one fitted shard model.")
+        ordered = sorted(
+            shards,
+            key=lambda m: getattr(
+                m.geno_model, "_shard_range", (0, m.cfg.geno_config.n_estimators)
+            )[0],
+        )
+        base = copy.deepcopy(ordered[0])
+        gm = base.geno_model
+        all_weak = []
+        all_val_scores = []
+        mi_parts = []
+        mv_parts = []
+        cum_members = 0
+        total_logical = 0
+        prev_end = None
+
+        for sh in ordered:
+            sgm = sh.geno_model
+            n_m = len(sgm.model)
+            all_weak.extend(copy.deepcopy(sgm.model))
+            all_val_scores.extend(getattr(sgm, "_shard_weak_val_scores", []))
+            r_start, r_end = getattr(sgm, "_shard_range", (0, sh.cfg.geno_config.n_estimators))
+            if prev_end is not None and r_start != prev_end:
+                raise ValueError(
+                    f"Shards must have contiguous non-overlapping estimator_range slices; "
+                    f"got ({prev_end}) followed by ({r_start}, {r_end})."
+                )
+            prev_end = r_end
+            total_logical += r_end - r_start
+            if sgm.member_interactions is not None and len(sgm.member_interactions) > 0:
+                mi = sgm.member_interactions.copy()
+                mi["estimator_idx"] = mi["estimator_idx"].to_numpy(dtype=np.int64) + cum_members
+                mi_parts.append(mi)
+            if sgm.member_variants is not None and len(sgm.member_variants) > 0:
+                mv = sgm.member_variants.copy()
+                mv["estimator_idx"] = mv["estimator_idx"].to_numpy(dtype=np.int64) + cum_members
+                mv_parts.append(mv)
+            cum_members += n_m
+
+        gm.cfg.estimator_range = None
+        gm.cfg.n_estimators = total_logical
+        base.cfg.geno_config.estimator_range = None
+        base.cfg.geno_config.n_estimators = total_logical
+        gm._shard_range = (0, total_logical)
+        gm._shard_weak_val_scores = all_val_scores
+        gm.aggregator.calibrate(
+            agg_scores=(
+                all_val_scores if len(all_val_scores) == len(all_weak) else [0.0] * len(all_weak)
+            ),
+            group_size=gm._filter_group_size(),
+        )
+        gm._init_model(all_weak)
+        if hasattr(base, "_train_annotation_df") and base._train_annotation_df is not None:
+            for col in ("neglogp", "LD_SCORE"):
+                if col in base._train_annotation_df.columns:
+                    gm.annotation_df[col] = (
+                        base._train_annotation_df[col].reindex(gm.annotation_df.index).to_numpy()
+                    )
+        gm.member_interactions = pd.concat(mi_parts, ignore_index=True) if mi_parts else None
+        gm.member_variants = pd.concat(mv_parts, ignore_index=True) if mv_parts else None
+        return base

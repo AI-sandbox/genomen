@@ -130,9 +130,17 @@ class WeakEstimator:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
-                hp.setdefault("random_state", self.cfg.seed)
-                hp.setdefault("max_iter", 4000)
-                model = Lasso(**hp)
+                solver = hp.pop("solver", "sklearn")
+                if solver == "celer" and self.cfg.backend != "gpu":
+                    from celer import Lasso as CelerLasso
+
+                    hp.setdefault("max_iter", 500)
+                    hp.setdefault("verbose", False)
+                    model = CelerLasso(**hp)
+                else:
+                    hp.setdefault("random_state", self.cfg.seed)
+                    hp.setdefault("max_iter", 4000)
+                    model = Lasso(**hp)
         elif self.cfg.model_name in ("linear_l2", "ridge"):
             if self.cfg.backend == "gpu":
                 try:
@@ -243,6 +251,7 @@ class WeakEstimator:
             hp.setdefault("device_type", "gpu" if self.cfg.backend == "gpu" else "cpu")
             hp.setdefault("verbose", -1)
             hp.setdefault("n_jobs", self.cfg.n_jobs)
+            hp.setdefault("force_col_wise", True)
             if self.cfg.classification:
                 from lightgbm import LGBMClassifier
 
@@ -260,8 +269,15 @@ class WeakEstimator:
             else:
                 from catboost import CatBoostRegressor
 
-            if self.cfg.backend == "gpu":
-                hp.setdefault("task_type", "GPU")
+            is_gpu = self.cfg.backend == "gpu" or str(hp.get("task_type", "")).upper() == "GPU"
+            if is_gpu:
+                hp["task_type"] = "GPU"
+                if "rsm" in hp:
+                    self._logger.warning(
+                        "CatBoost GPU does not support `rsm` for pointwise losses; dropping `rsm`."
+                    )
+                    hp.pop("rsm", None)
+                hp.setdefault("border_count", 4)
             if self.cfg.seed is not None:
                 hp.pop("seed", None)
                 hp["random_seed"] = self.cfg.seed
@@ -287,8 +303,8 @@ class WeakEstimator:
             else:
                 from xgboost import XGBRegressor
 
+            hp.setdefault("tree_method", "hist")
             if self.cfg.backend == "gpu":
-                hp.setdefault("tree_method", "hist")
                 hp.setdefault("device", "cuda")
             if self.cfg.seed is not None:
                 hp["seed"] = self.cfg.seed

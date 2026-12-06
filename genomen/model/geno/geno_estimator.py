@@ -39,6 +39,49 @@ from ..configs import GenoConfig, ModelConfig, TrainConfig
 from .geno_aggregator import GenoAggregator
 from .weak_geno_estimator import WeakGenoEstimator, interaction_worker
 
+try:
+    from numba import njit, prange
+
+    @njit(parallel=True)
+    def _fold_suff_stats_int8_numba(
+        G: np.ndarray, y: np.ndarray, fold_id: np.ndarray, n_folds: int
+    ):
+        """Single-pass cache-friendly per-fold sufficient stats directly on int8 genotypes."""
+        n, p = G.shape
+        n_obs = np.zeros((n_folds, p), dtype=np.int64)
+        sum_x = np.zeros((n_folds, p), dtype=np.float64)
+        sum_x2 = np.zeros((n_folds, p), dtype=np.float64)
+        sum_xy = np.zeros((n_folds, p), dtype=np.float64)
+        sum_y = np.zeros((n_folds, p), dtype=np.float64)
+        for f in prange(n_folds):
+            for i in range(n):
+                if fold_id[i] == f:
+                    yi = float(y[i])
+                    row = G[i]
+                    for j in range(p):
+                        v = row[j]
+                        if v >= 0:
+                            n_obs[f, j] += 1
+                            sum_y[f, j] += yi
+                            if v == 1:
+                                sum_x[f, j] += 1.0
+                                sum_x2[f, j] += 1.0
+                                sum_xy[f, j] += yi
+                            elif v == 2:
+                                sum_x[f, j] += 2.0
+                                sum_x2[f, j] += 4.0
+                                sum_xy[f, j] += 2.0 * yi
+                            elif v != 0:
+                                fv = float(v)
+                                sum_x[f, j] += fv
+                                sum_x2[f, j] += fv * fv
+                                sum_xy[f, j] += fv * yi
+        return n_obs, sum_x, sum_x2, sum_xy, sum_y
+
+    _HAS_NUMBA = True
+except Exception:  # pragma: no cover - fallback when numba unavailable
+    _HAS_NUMBA = False
+
 
 class _DeferredRead:
     """Defer reading evaluation DataBatches until feature selection has narrowed the variant set."""
@@ -616,12 +659,107 @@ class GenoEstimator:
             )
         return score
 
+    def _score_all_folds_for_group(
+        self,
+        train_data: DataSet,
+        group: int,
+        batch_sample_idxs: npt.NDArray,
+        variant_idxs: npt.NDArray,
+        fold_of: pd.Series,
+        n_folds: int,
+        cv: bool,
+        chunk_size: int = 5_000,
+    ) -> npt.NDArray:
+        """Compute exact per-fold |corr(genotype, y)| for all K folds in ONE int8 read pass."""
+        cache = getattr(self, "_group_fold_scores_cache", None)
+        if cache is not None and cache[0] == group:
+            return cache[1]
+
+        rows_u = np.unique(np.asarray(batch_sample_idxs, dtype=np.uint32))
+        f_arr = fold_of.reindex(rows_u).to_numpy(dtype=np.int32)
+        y_raw, _, residuals, _ = train_data.phenotype[rows_u]
+        y = np.asarray(
+            residuals if (self.cfg.use_resids and residuals is not None) else y_raw,
+            dtype=np.float64,
+        )
+        p = len(variant_idxs)
+        scores = np.zeros((n_folds, p), dtype=np.float64)
+        if len(rows_u) < 2 or p == 0:
+            self._group_fold_scores_cache = (group, scores)
+            return scores
+
+        # Precompute per-fold y_norm over ALL training rows of each fold fit
+        y_norms = np.zeros(n_folds, dtype=np.float64)
+        for f in range(n_folds):
+            m = (f_arr != f) if cv else (f_arr == f)
+            yf = y[m]
+            if len(yf) >= 2:
+                yfc = yf - yf.mean()
+                y_norms[f] = float(np.sqrt(np.dot(yfc, yfc)))
+
+        v_arr = np.asarray(variant_idxs, dtype=np.uint32)
+        for s0 in range(0, p, chunk_size):
+            s1 = min(s0 + chunk_size, p)
+            X_raw, _ = train_data.genotype[rows_u, v_arr[s0:s1]]
+            G_chunk = np.ascontiguousarray(X_raw, dtype=np.int8)
+            if _HAS_NUMBA:
+                n_obs, sx, sx2, sxy, sy = _fold_suff_stats_int8_numba(G_chunk, y, f_arr, n_folds)
+            else:  # pragma: no cover
+                cw = s1 - s0
+                n_obs = np.zeros((n_folds, cw), dtype=np.int64)
+                sx = np.zeros((n_folds, cw), dtype=np.float64)
+                sx2 = np.zeros((n_folds, cw), dtype=np.float64)
+                sxy = np.zeros((n_folds, cw), dtype=np.float64)
+                sy = np.zeros((n_folds, cw), dtype=np.float64)
+                for f in range(n_folds):
+                    mf = f_arr == f
+                    Gf = G_chunk[mf]
+                    ok = Gf >= 0
+                    Gf_f = np.where(ok, Gf, 0).astype(np.float64)
+                    yf = y[mf]
+                    n_obs[f] = ok.sum(axis=0)
+                    sx[f] = Gf_f.sum(axis=0)
+                    sx2[f] = (Gf_f * Gf_f).sum(axis=0)
+                    sxy[f] = yf @ Gf_f
+                    sy[f] = yf @ ok.astype(np.float64)
+
+            if cv:
+                tot_n = n_obs.sum(axis=0)
+                tot_x = sx.sum(axis=0)
+                tot_x2 = sx2.sum(axis=0)
+                tot_xy = sxy.sum(axis=0)
+                tot_y = sy.sum(axis=0)
+            for f in range(n_folds):
+                if y_norms[f] <= 0.0:
+                    continue
+                if cv:
+                    nf = np.maximum(tot_n - n_obs[f], 1)
+                    x_s = tot_x - sx[f]
+                    x2_s = tot_x2 - sx2[f]
+                    xy_s = tot_xy - sxy[f]
+                    y_s = tot_y - sy[f]
+                else:
+                    nf = np.maximum(n_obs[f], 1)
+                    x_s = sx[f]
+                    x2_s = sx2[f]
+                    xy_s = sxy[f]
+                    y_s = sy[f]
+                mx = x_s / nf
+                num = xy_s - mx * y_s
+                ssx = np.maximum(x2_s - x_s * mx, 0.0)
+                den = np.sqrt(ssx) * y_norms[f]
+                scores[f, s0:s1] = np.abs(np.where(den > 0.0, num / np.maximum(den, 1e-12), 0.0))
+
+        self._group_fold_scores_cache = (group, scores)
+        return scores
+
     def _group_features(
         self,
         train_data: DataSet,
         group: int | tuple[int, int],
         variant_idxs: npt.NDArray,
         sample_idxs: npt.NDArray | None = None,
+        precomputed_score: npt.NDArray | None = None,
     ) -> npt.NDArray:
         """Select (and optionally LD-clump) the feature set for `group` (estimator or `(estimator, fold)`)."""
         cache = getattr(self, "_group_feature_cache", None)
@@ -630,7 +768,9 @@ class GenoEstimator:
         fs = self.cfg.preprocessing_config.feature_selection
         k = min(int(fs.k), len(variant_idxs)) if fs.method == "k_best" else len(variant_idxs)
         mode = getattr(self.cfg, "fold_select_controls", "fit")
-        if mode == "all" or sample_idxs is None:
+        if precomputed_score is not None:
+            score = np.asarray(precomputed_score, dtype=np.float64)
+        elif mode == "all" or sample_idxs is None:
             corr_ser = self._precompute_marginal_stats(train_data)
             score = corr_ser.reindex(variant_idxs).fillna(0.0).to_numpy()
         else:
@@ -717,6 +857,7 @@ class GenoEstimator:
                     if getattr(self.cfg, "fold_resample_controls", False)
                     else None
                 )
+                batch_sample_idxs = np.asarray(sample_idxs)
                 if getattr(self.cfg, "fold_shared_partition", True):
                     fold_of = self._shared_fold_ids(train_data, n_folds)
                     in_fit = (lambda f: f != fold) if cv else (lambda f: f == fold)
@@ -763,11 +904,24 @@ class GenoEstimator:
 
                 if shared_feat and select_mode == "fit":
                     # Select strictly on this fold fit's own training rows (no held-out fold leakage).
+                    pre_score = None
+                    if getattr(self.cfg, "fold_shared_partition", True) and ss is None:
+                        all_fold_scores = self._score_all_folds_for_group(
+                            train_data,
+                            group,
+                            batch_sample_idxs,
+                            np.asarray(variant_idxs),
+                            fold_of,
+                            n_folds,
+                            cv,
+                        )
+                        pre_score = all_fold_scores[fold]
                     variant_idxs = self._group_features(
                         train_data,
                         (group, fold),
                         np.asarray(variant_idxs),
                         sample_idxs=np.asarray(sample_idxs),
+                        precomputed_score=pre_score,
                     )
 
                 if getattr(self.cfg, "fold_shared_partition", True):
@@ -1311,12 +1465,31 @@ class GenoEstimator:
         patience_counter = 0
         best_iter = 0
 
-        n_rounds = self.cfg.n_estimators * (n_folds if n_folds > 1 else 1)
-        if self.cfg.is_ensemble:
-            n_batches = n_rounds
-            self.train_cfg.batch_size = len(self.cfg.model_config.ensemble_estimator_names)
+        fold_mult = n_folds if n_folds > 1 else 1
+        est_range = getattr(self.cfg, "estimator_range", None)
+        if est_range is not None:
+            est_start, est_end = int(est_range[0]), int(est_range[1])
+            if not (0 <= est_start < est_end <= self.cfg.n_estimators):
+                raise ValueError(
+                    f"estimator_range {(est_start, est_end)} out of bounds for n_estimators={self.cfg.n_estimators}"
+                )
         else:
-            n_batches = math.ceil(n_rounds / self.train_cfg.batch_size)
+            est_start, est_end = 0, self.cfg.n_estimators
+
+        n_rounds = self.cfg.n_estimators * fold_mult
+        if self.cfg.is_ensemble:
+            self.train_cfg.batch_size = len(self.cfg.model_config.ensemble_estimator_names)
+            start_batch = est_start * fold_mult
+            end_batch = est_end * fold_mult
+        else:
+            if est_range is not None and (est_start * fold_mult) % self.train_cfg.batch_size != 0:
+                raise ValueError(
+                    f"estimator_range start * fold_mult ({est_start * fold_mult}) must be divisible by "
+                    f"batch_size ({self.train_cfg.batch_size})"
+                )
+            start_batch = (est_start * fold_mult) // self.train_cfg.batch_size
+            end_batch = math.ceil((est_end * fold_mult) / self.train_cfg.batch_size)
+        n_batches = end_batch
 
         background_sample_idxs = (
             train_data.get_background_sample_idxs(
@@ -1330,14 +1503,17 @@ class GenoEstimator:
         self._fold_ids = None
         self._trained_sample_idxs = np.array([], dtype=np.uint32)
         self._group_feature_cache = None
+        self._group_fold_scores_cache = None
+        self._shard_range = (est_start, est_end)
 
         parallel_folds = bool(
             getattr(self.cfg, "parallel_folds", False) and self.cfg.is_ensemble and n_folds > 1
         )
         fold_results: dict = {}
+        track_intermediate = self.train_cfg.patience > 0 or self.train_cfg.log_with_wandb
 
-        progress_bar = tqdm(range(n_batches))
-        for batch_idx in progress_bar:
+        progress_bar = tqdm(range(start_batch, end_batch))
+        for local_step, batch_idx in enumerate(progress_bar):
             if parallel_folds:
                 if batch_idx not in fold_results:
                     fold_results = self._run_fold_group(
@@ -1379,22 +1555,25 @@ class GenoEstimator:
             metrics["geno_weak_estimator_val"].extend(batch_val_scores)
             metrics["geno_weak_estimator_test"].extend(batch_test_scores)
 
-            _group_size = self._filter_group_size()
-            if self.cfg.aggregator_config.hold_out_neeeded:
-                self.aggregator.calibrate(
-                    agg_scores=metrics["geno_aggregation_scores"],
-                    agg_preds=aggregation_preds,
-                    agg_labels=agg_labels,
-                    agg_sample_weight=agg_sample_weight,
-                    group_size=_group_size,
-                )
-            else:
-                self.aggregator.calibrate(
-                    agg_scores=metrics["geno_weak_estimator_val"],
-                    group_size=_group_size,
-                )
+            is_last_batch = batch_idx == end_batch - 1
+            if track_intermediate or is_last_batch:
+                _group_size = self._filter_group_size()
+                if self.cfg.aggregator_config.hold_out_neeeded:
+                    self.aggregator.calibrate(
+                        agg_scores=metrics["geno_aggregation_scores"],
+                        agg_preds=aggregation_preds,
+                        agg_labels=agg_labels,
+                        agg_sample_weight=agg_sample_weight,
+                        group_size=_group_size,
+                    )
+                else:
+                    self.aggregator.calibrate(
+                        agg_scores=metrics["geno_weak_estimator_val"],
+                        group_size=_group_size,
+                    )
 
-            if val_data:
+            batch_strong_val_metric = None
+            if val_data and (track_intermediate or is_last_batch):
                 y_val = val_data.get_labels(use_resids=False)
                 batch_strong_val_pred = self.aggregator(weak_estimator_val_preds)
                 batch_strong_val_metric = utils.score(
@@ -1405,7 +1584,7 @@ class GenoEstimator:
                 )
                 metrics["geno_strong_estimator_val"].append(batch_strong_val_metric)
 
-            if test_data:
+            if test_data and (track_intermediate or is_last_batch):
                 y_test = test_data.get_labels(use_resids=False)
                 batch_strong_test_pred = self.aggregator(weak_estimator_test_preds)
                 batch_strong_test_metric = utils.score(
@@ -1421,7 +1600,7 @@ class GenoEstimator:
                     raise ValueError("Cannot use early stopping without validation set!")
                 if batch_strong_val_metric > current_best_val:
                     current_best_val = batch_strong_val_metric
-                    best_iter = batch_idx
+                    best_iter = local_step
                     patience_counter = 0
                 else:
                     patience_counter += 1
@@ -1460,21 +1639,23 @@ class GenoEstimator:
                             log_payload[f"{k}_{model_name}"] = v[i]
                     wandb.log(log_payload, step=estimator_idx + i)
 
-            if val_data:
+            if val_data and batch_strong_val_metric is not None:
                 latest_weak = sum(metrics["geno_weak_estimator_val"]) / len(
                     metrics["geno_weak_estimator_val"]
                 )
                 progress_bar.set_description(
                     f"Batch={batch_idx}: Avg weak val {self.train_cfg.scorer}={latest_weak:.4f} - "
                     f"Strong val {self.train_cfg.scorer}={batch_strong_val_metric:.4f} - "
-                    f"Trained={(batch_idx + 1) * self.train_cfg.batch_size}"
+                    f"Trained={(local_step + 1) * self.train_cfg.batch_size}"
                 )
             else:
                 progress_bar.set_description(
-                    f"Batch={batch_idx} - Trained={(batch_idx + 1) * self.train_cfg.batch_size}"
+                    f"Batch={batch_idx} - Trained={(local_step + 1) * self.train_cfg.batch_size}"
                 )
 
         self._fold_group_cache = None
+        self._group_fold_scores_cache = None
+        self._shard_weak_val_scores = list(metrics["geno_weak_estimator_val"])
         if self._fold_ids is not None:
             fa = self._fold_ids.rename_axis("sample_idx").reset_index()
             fa["in_training"] = np.isin(fa["sample_idx"].to_numpy(), self._trained_sample_idxs)

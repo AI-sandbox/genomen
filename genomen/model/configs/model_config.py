@@ -2,7 +2,7 @@ import json
 from copy import deepcopy
 from dataclasses import asdict, field
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import yaml
 from pydantic.dataclasses import dataclass
@@ -292,6 +292,14 @@ class GenoConfig:
     parallel_folds: bool = field(
         default=False,
         metadata={"help": "Fit the K fold rounds of an estimator concurrently in threads."},
+    )
+    estimator_range: Optional[Tuple[int, int]] = field(
+        default=None,
+        metadata={
+            "help": "Optional half-open [start, end) slice of logical estimators to fit in this shard "
+            "(for embarrassingly parallel multi-node / multi-GPU SLURM training, combined via "
+            "GenomenModel.merge_shards). None fits all [0, n_estimators)."
+        },
     )
     final_refit: bool = field(
         default=False,

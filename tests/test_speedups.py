@@ -1,0 +1,242 @@
+"""Unit tests for training speedups: 1-pass Numba per-fold scoring, estimator sharding, and GPU/estimator defaults."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+
+from genomen.data import DataSet, split
+from genomen.data.data_set.config import (
+    CovarConfig,
+    DataSetConfig,
+    SampleSamplingConfig,
+    VariantSamplingConfig,
+)
+from genomen.model import GenomenModel
+from genomen.model.configs import (
+    AggregatorConfig,
+    GenoConfig,
+    GenomenModelConfig,
+    ModelConfig,
+    TrainConfig,
+)
+from genomen.model.configs.model_config import (
+    FeatureSelectionConfig,
+    GenoPreprocessingConfig,
+)
+from genomen.model.geno.geno_estimator import GenoEstimator
+from genomen.model.weak_estimator import WeakEstimator
+
+
+def test_single_pass_numba_per_fold_scoring_matches_naive():
+    """1-pass Numba int8 sufficient-stats per-fold scoring matches per-fold float32 scoring exactly."""
+    rng = np.random.default_rng(123)
+    n, p, n_folds = 300, 120, 5
+    G = rng.binomial(2, 0.35, size=(n, p)).astype(np.int8)
+    G.ravel()[rng.choice(n * p, size=int(0.02 * n * p), replace=False)] = -127
+    y = (
+        1.5 * np.where(G[:, 0] >= 0, G[:, 0], 0.7)
+        - 1.0 * np.where(G[:, 3] >= 0, G[:, 3], 0.7)
+        + rng.normal(size=n)
+    )
+
+    class _DummyGeno:
+        def __getitem__(self, key):
+            r, c = key
+            return G[np.ix_(r, c)], None
+
+    class _DummyPheno:
+        def __getitem__(self, rows):
+            return y[rows], None, None, None
+
+    ds = SimpleNamespace(genotype=_DummyGeno(), phenotype=_DummyPheno())
+    sample_idxs = np.arange(n, dtype=np.uint32)
+    variant_idxs = np.arange(p, dtype=np.int64)
+    fold_of = pd.Series(np.arange(n, dtype=np.int32) % n_folds, index=sample_idxs)
+
+    est = GenoEstimator(GenoConfig(fold_select_controls="fit"))
+    est.train_cfg = TrainConfig(classification=False, seed=0)
+
+    for cv in (True, False):
+        est._group_fold_scores_cache = None
+        fast = est._score_all_folds_for_group(
+            ds, 0, sample_idxs, variant_idxs, fold_of, n_folds, cv=cv, chunk_size=40
+        )
+        for f in range(n_folds):
+            rows_f = (
+                sample_idxs[fold_of.to_numpy() != f] if cv else sample_idxs[fold_of.to_numpy() == f]
+            )
+            naive = est._score_variants_on_rows(ds, rows_f, variant_idxs, chunk_size=40)
+            np.testing.assert_allclose(fast[f], naive, atol=1e-6, rtol=1e-5)
+
+
+def test_estimator_sharding_merge_matches_serial_bit_for_bit(tmp_path, monkeypatch):
+    """Splitting estimators across `estimator_range` shards and merging matches a serial fit bit-for-bit."""
+    demo_dir = Path(__file__).resolve().parents[1] / "data" / "demo"
+    monkeypatch.setenv("GENOMEN_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("RESULT_PATH", str(tmp_path / "results"))
+
+    # Add a deterministic continuous trait to a temporary copy of demo_master.phe
+    master_df = pd.read_csv(demo_dir / "demo_master.phe", sep="\t")
+    rng_y = np.random.default_rng(7)
+    master_df["CONT_PHENO"] = (
+        0.5 * master_df["PHENO1"].to_numpy(dtype=float)
+        + 0.02 * master_df["age"].to_numpy(dtype=float)
+        + rng_y.normal(size=len(master_df))
+    )
+    master_path = tmp_path / "demo_master_cont.phe"
+    master_df.to_csv(master_path, sep="\t", index=False)
+
+    monkeypatch.setenv("BED_PATH", str(demo_dir / "demo.bed"))
+    monkeypatch.setenv("BIM_PATH", str(demo_dir / "demo.bim"))
+    monkeypatch.setenv("FAM_PATH", str(demo_dir / "demo.fam"))
+    monkeypatch.setenv("MASTER_PATH", str(master_path))
+
+    ds_cfg = DataSetConfig(
+        phenotype_id="CONT_PHENO",
+        classification=False,
+        populations=["demo"],
+        maf_threshold=0.01,
+        missingness_threshold=0.2,
+        ld_r2_window_kb=500.0,
+        ld_r2_n=500,
+        ld_r2_min=0.01,
+        covar_config=CovarConfig(include_covars=True, covar_keys=["age", "sex"]),
+        sample_sampling=SampleSamplingConfig(strat="random", max_samples=None),
+        variant_sampling=VariantSamplingConfig(strat="random", max_features=80),
+    )
+
+    def _make_splits():
+        full = DataSet(ds_cfg)
+        tr, te, va = split(full, split_by_col=("split", ("train", "test", "val")))
+        return tr, va, te
+
+    def _make_model(est_range):
+        geno_cfg = GenoConfig(
+            n_estimators=4,
+            estimator_range=est_range,
+            sample_folds=2,
+            fold_mode="cv",
+            fold_shared_partition=True,
+            fold_shared_features=True,
+            fold_select_controls="fit",
+            clump_r2=0.5,
+            clump_select="sample",
+            compute_interactions=True,
+            keep_member_interactions=True,
+            n_shap_background=60,
+            preprocessing_config=GenoPreprocessingConfig(
+                feature_selection=FeatureSelectionConfig(method="k_best", k=30)
+            ),
+            model_config=ModelConfig(
+                model_name="ensemble",
+                ensemble_estimator_names=["linear_l1", "catboost"],
+                hyperparameters={
+                    "linear_l1": {"alpha": 0.05},
+                    "catboost": {
+                        "iterations": 12,
+                        "depth": 3,
+                        "learning_rate": 0.1,
+                        "border_count": 4,
+                    },
+                },
+            ),
+            aggregator_config=AggregatorConfig(filter_strat="none", agg_strat="mean"),
+        )
+        tcfg = TrainConfig(
+            classification=False,
+            patience=0,
+            seed=42,
+            n_jobs=1,
+            compute_shap=True,
+            save_model=False,
+            save_annotation=False,
+            log_with_wandb=False,
+        )
+        return (
+            GenomenModel(
+                GenomenModelConfig(
+                    classification=False,
+                    include_covars=True,
+                    geno_config=geno_cfg,
+                )
+            ),
+            tcfg,
+        )
+
+    # Full serial fit [0, 4)
+    tr0, va0, te0 = _make_splits()
+    m_full, tcfg0 = _make_model(None)
+    m_full.fit(tr0, va0, train_cfg=tcfg0, test_data=te0)
+    _, _, pred_full = m_full.predict(te0)
+
+    # Two independent shards [0, 2) and [2, 4)
+    shards = []
+    for rng_slice in ((0, 2), (2, 4)):
+        tr_s, va_s, te_s = _make_splits()
+        ms, tcfg_s = _make_model(rng_slice)
+        ms.fit(tr_s, va_s, train_cfg=tcfg_s, test_data=te_s)
+        shards.append(ms)
+
+    merged = GenomenModel.merge_shards(shards)
+    _, _, pred_merged = merged.predict(te0)
+
+    assert len(merged.geno_model.model) == len(m_full.geno_model.model)
+    np.testing.assert_allclose(pred_merged, pred_full, atol=1e-10, rtol=1e-10)
+    assert len(merged.geno_model.member_variants) == len(m_full.geno_model.member_variants)
+    assert len(merged.geno_model.member_interactions) == len(m_full.geno_model.member_interactions)
+    sel_full = m_full.select_interactions()
+    sel_merged = merged.select_interactions()
+    assert sel_merged["summary"]["n_tests_trans"] == sel_full["summary"]["n_tests_trans"]
+    assert sel_merged["summary"]["n_tests_cis"] == sel_full["summary"]["n_tests_cis"]
+
+
+def test_weak_estimator_gpu_and_speed_defaults():
+    """Verify CatBoost GPU drops CPU-only rsm + sets border_count=4, LGBM col_wise, XGB hist, celer Lasso."""
+    # CatBoost GPU strips rsm and sets border_count=4
+    cb_gpu = WeakEstimator(
+        ModelConfig(
+            model_name="catboost",
+            classification=False,
+            backend="gpu",
+            hyperparameters={"iterations": 10, "rsm": 0.2},
+            n_jobs=2,
+            seed=0,
+        )
+    )
+    params = cb_gpu.model.get_params()
+    assert params["task_type"] == "GPU"
+    assert "rsm" not in params
+    assert params["border_count"] == 4
+
+    # LightGBM defaults to force_col_wise=True
+    lgbm = WeakEstimator(ModelConfig(model_name="lightgbm", classification=False, n_jobs=2, seed=0))
+    assert lgbm.model.get_params()["force_col_wise"] is True
+
+    # XGBoost defaults to tree_method="hist"
+    xgb = WeakEstimator(ModelConfig(model_name="xgboost", classification=False, n_jobs=2, seed=0))
+    assert xgb.model.get_params()["tree_method"] == "hist"
+
+    # linear_l1 supports solver="celer" matching sklearn Lasso
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(200, 30)).astype(np.float32)
+    y = (X[:, 0] - 0.5 * X[:, 1] + 0.1 * rng.normal(size=200)).astype(np.float32)
+    m_sk = WeakEstimator(
+        ModelConfig(
+            model_name="linear_l1", classification=False, hyperparameters={"alpha": 0.05}, seed=0
+        )
+    )
+    m_cel = WeakEstimator(
+        ModelConfig(
+            model_name="linear_l1",
+            classification=False,
+            hyperparameters={"alpha": 0.05, "solver": "celer"},
+            seed=0,
+        )
+    )
+    m_sk.fit(X, y)
+    m_cel.fit(X, y)
+    np.testing.assert_allclose(m_sk.model.coef_, m_cel.model.coef_, atol=1e-3)
