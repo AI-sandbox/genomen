@@ -169,3 +169,53 @@ def test_clump_selection_sampled_representative_and_top(tmp_path):
         dummy_ds, 0, vidx, order, k=2, r2_thr=0.5, **est_top._clump_sampling(0, score)
     )
     assert kept_top.tolist() == [0, 3]
+
+
+def test_per_fold_selection_uses_only_fold_training_rows(tmp_path):
+    """Default fold_select_controls='fit' scores variants strictly on each fold's training rows."""
+    from types import SimpleNamespace
+
+    from genomen.model.configs import GenoConfig, TrainConfig
+    from genomen.model.geno.geno_estimator import GenoEstimator
+
+    rng = np.random.default_rng(7)
+    n = 200
+    G = rng.binomial(2, 0.4, size=(n, 6)).astype(np.int8)
+    # Build two label vectors that agree on rows 0..159 (fold training rows) and flip completely on 160..199 (held-out fold)
+    y_base = 2.0 * G[:, 0] + rng.normal(scale=0.5, size=n)
+    y_flipped_heldout = y_base.copy()
+    y_flipped_heldout[160:] = 50.0 * G[160:, 5]  # huge signal ONLY in held-out rows!
+
+    class _DummyGeno:
+        def __getitem__(self, key):
+            r, c = key
+            return G[np.ix_(r, c)], None
+
+    class _DummyPheno:
+        def __init__(self, y_arr):
+            self.y = y_arr
+
+        def __getitem__(self, rows):
+            return self.y[rows], None, None, None
+
+    train_rows = np.arange(160, dtype=np.uint32)
+    all_v = np.arange(6, dtype=np.int64)
+
+    est1 = GenoEstimator(GenoConfig(fold_select_controls="fit"))
+    est1.train_cfg = TrainConfig(classification=False, seed=0)
+    est1.cfg.preprocessing_config.feature_selection.method = "k_best"
+    est1.cfg.preprocessing_config.feature_selection.k = 2
+    ds1 = SimpleNamespace(genotype=_DummyGeno(), phenotype=_DummyPheno(y_base))
+    kept1 = est1._group_features(ds1, (0, 0), all_v, sample_idxs=train_rows)
+
+    est2 = GenoEstimator(GenoConfig(fold_select_controls="fit"))
+    est2.train_cfg = TrainConfig(classification=False, seed=0)
+    est2.cfg.preprocessing_config.feature_selection.method = "k_best"
+    est2.cfg.preprocessing_config.feature_selection.k = 2
+    ds2 = SimpleNamespace(genotype=_DummyGeno(), phenotype=_DummyPheno(y_flipped_heldout))
+    kept2 = est2._group_features(ds2, (0, 0), all_v, sample_idxs=train_rows)
+
+    assert est1.cfg.fold_select_controls == "fit"
+    assert np.array_equal(kept1, kept2)
+    assert 0 in kept1
+    assert 5 not in kept1

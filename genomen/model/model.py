@@ -302,13 +302,14 @@ class GenomenModel:
         out_dir: str | Path | None = None,
         sumstats: str | None = None,
         adjustment: Literal["chi2", "chi2_poly"] = "chi2",
-        fdr: float = 0.1,
+        fdr: float = 0.05,
         ld_r2_tag: float = 0.5,
-        cis_r2: float = 0.01,
+        min_fold_support: int = 2,
+        cis_r2: float = 0.1,
         clump_r2: float = 0.1,
         bh_scope: Literal["track", "all"] = "track",
     ) -> dict:
-        """Run the Strube + LD-pooled vID interaction discovery pipeline on the fitted ensemble."""
+        """Run the unified LD-aware Strube vID interaction discovery pipeline on the fitted ensemble."""
         from .geno.vid import select_interactions_from_tables
 
         gm = self.geno_model
@@ -341,6 +342,7 @@ class GenomenModel:
             adjustment=adjustment,
             fdr=fdr,
             ld_r2_tag=ld_r2_tag,
+            min_fold_support=min_fold_support,
             cis_r2=cis_r2,
             clump_r2=clump_r2,
             bh_scope=bh_scope,

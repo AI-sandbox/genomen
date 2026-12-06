@@ -89,7 +89,7 @@ To use your own data, follow the [getting started guide](docs/notebooks/getting_
 
 ### Variant Interaction Discovery (`vID`) and SHAP Decomposition
 
-To discover high-confidence variant interactions using within-estimator LD clumping, cross-split replication, `chi2` marginal null adjustment, and Strube + LD-pooled cross-estimator testing, set `ld_r2_window_kb` on `DataSetConfig` and `compute_interactions: true`, `keep_member_interactions: true` (plus optional `sample_folds` and `clump_r2`) on `GenoConfig`, then call:
+To discover high-confidence variant interactions using per-fold LD-clumped variant selection (`fold_select_controls="fit"`, `clump_r2=0.5`), `chi2` marginal null adjustment, and unified LD-aware Strube fold/cross-estimator pooling (`min_fold_support=2`, `fdr=0.05`, `cis_r2=0.1`), set `ld_r2_window_kb` on `DataSetConfig` and `compute_interactions: true`, `keep_member_interactions: true` (plus `sample_folds` and `clump_r2`) on `GenoConfig`, then call:
 
 ```python
 selection = model.select_interactions(out_dir="artifacts/selection")

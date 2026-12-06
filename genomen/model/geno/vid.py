@@ -1,10 +1,14 @@
-"""Variant Interaction Discovery (vID): Strube fold & LD-pooled cross-estimator testing.
+"""Variant Interaction Discovery (vID): unified LD-aware Strube fold & cross-estimator testing.
 
 Implements the four-stage vID calibration pipeline for tree-ensemble SHAP interactions:
 1. Per-fold marginal chi-square adjustment (`chi2` default, or `chi2_poly`) with robust median/MAD z-scores.
-2. Within-estimator fold Strube aggregation accounting for training-sample overlap (`rho_fold`).
-3. Cross-estimator LD-aware Strube pooling over panel-eligible estimators (`E_ij`, `rho_est`).
-4. LD-based cis/trans track routing (`r^2 > cis_r2`), Benjamini-Hochberg FDR, and LD clumping.
+2. Within-estimator LD-aware Strube fold aggregation over panel-eligible folds (`E_ij^(b)`, `rho_fold`),
+   discarding pairs not matched in at least `min_fold_support` folds (default 2 when `n_folds > 1`).
+3. Cross-estimator LD-aware Strube pooling using the same matcher and 3-tier null correlation rule
+   (`links_null` -> `exact_pooled` -> fixed prior), normalized over estimators with at least
+   `min_fold_support` panel-eligible folds (`E_ij`, `rho_est`).
+4. LD-based cis/trans track routing (`r^2 > cis_r2` or `< cis_kb`), Benjamini-Hochberg FDR (`q = 0.05`),
+   and LD clumping (`r^2 >= 0.1` or `<= 250 kb`).
 """
 
 from __future__ import annotations
@@ -22,6 +26,9 @@ from scipy.stats import spearmanr
 from ...data.data_set.ld_r2 import LDTable
 
 EPS = 1e-12
+RHO_MIN_POOLED = 500
+FOLD_RHO_PRIOR = 0.6
+EST_RHO_PRIOR = 0.4
 
 
 def _ols_with_intercept(X: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -162,6 +169,528 @@ def adjust_chi2_poly(
     return out
 
 
+def _far_from_signal(
+    vi: np.ndarray,
+    vj: np.ndarray,
+    signal_snps: np.ndarray,
+    chrom: pd.Series | None,
+    pos: pd.Series | None,
+    unlinked_kb: float = 1000.0,
+) -> np.ndarray:
+    """True where neither endpoint lies within `+-unlinked_kb` of any variant in `signal_snps`."""
+    ok = np.ones(len(vi), dtype=bool)
+    if chrom is None or pos is None or len(signal_snps) == 0 or len(vi) == 0:
+        return ok
+    sc = chrom.reindex(signal_snps).astype(str).to_numpy()
+    sp = pos.reindex(signal_snps).to_numpy(dtype=np.int64)
+    window_bp = float(unlinked_kb) * 1000.0
+    for v in (vi, vj):
+        vc = chrom.reindex(v).astype(str).to_numpy()
+        vp = pos.reindex(v).to_numpy(dtype=np.int64)
+        for c in np.unique(vc):
+            sps = np.sort(sp[sc == c])
+            if len(sps) == 0:
+                continue
+            idx = np.flatnonzero(vc == c)
+            gp = vp[idx]
+            k = np.searchsorted(sps, gp)
+            lo_d = np.abs(gp - sps[np.clip(k - 1, 0, len(sps) - 1)])
+            hi_d = np.abs(sps[np.clip(k, 0, len(sps) - 1)] - gp)
+            ok[idx[np.minimum(lo_d, hi_d) <= window_bp]] = False
+    return ok
+
+
+def _unified_rho(
+    links: pd.DataFrame,
+    tuples: pd.DataFrame,
+    signal_snps: np.ndarray,
+    *,
+    prior: float,
+    chrom: pd.Series | None = None,
+    pos: pd.Series | None = None,
+    z_null: float = 1.96,
+    unlinked_kb: float = 1000.0,
+    min_pooled: int = RHO_MIN_POOLED,
+) -> tuple[float, str, dict]:
+    """Shared 3-tier null correlation estimator for both fold and cross-estimator aggregation.
+
+    1. `links_null`: Spearman -> Pearson (`2 sin(pi rs / 6)`) on null-filtered LD-matched links
+       (`|z| < z_null` in both units and both anchor endpoints `> unlinked_kb` from any `z > 4`
+       pair), when at least `min_pooled` null links are available.
+    2. `exact_pooled`: Pearson correlation over exact shared-pair tuples across units when at
+       least `min_pooled` tuples exist.
+    3. `prior`: fixed level-specific prior (`FOLD_RHO_PRIOR` or `EST_RHO_PRIOR`), avoiding an
+       anti-conservative `0.0` fallback when too few shared pairs exist.
+    """
+    counts: dict[str, float | int] = {
+        "n_links": int(len(links)),
+        "n_null_links": 0,
+        "n_tuples": int(len(tuples)),
+        "prior": float(prior),
+    }
+    if len(links) > 0:
+        la = links["z_a"].to_numpy(dtype=np.float64)
+        lb = links["z_b"].to_numpy(dtype=np.float64)
+        nul = (
+            np.isfinite(la)
+            & np.isfinite(lb)
+            & (np.abs(la) < z_null)
+            & (np.abs(lb) < z_null)
+            & _far_from_signal(
+                links["vi_a"].to_numpy(dtype=np.int64),
+                links["vj_a"].to_numpy(dtype=np.int64),
+                signal_snps,
+                chrom,
+                pos,
+                unlinked_kb=unlinked_kb,
+            )
+        )
+        n_null = int(nul.sum())
+        counts["n_null_links"] = n_null
+        if n_null >= min_pooled:
+            rs = float(spearmanr(la[nul], lb[nul]).statistic)
+            val = float(np.clip(max(_spearman_to_pearson(rs), 0.0), 0.0, 0.999))
+            counts["links_null"] = val
+            return val, "links_null", counts
+
+    if len(tuples) >= min_pooled:
+        ta = tuples["z_a"].to_numpy(dtype=np.float64)
+        tb = tuples["z_b"].to_numpy(dtype=np.float64)
+        ok = np.isfinite(ta) & np.isfinite(tb)
+        if int(ok.sum()) >= min_pooled:
+            r = float(np.corrcoef(ta[ok], tb[ok])[0, 1])
+            val = float(np.clip(max(r if np.isfinite(r) else 0.0, 0.0), 0.0, 0.999))
+            counts["exact_pooled"] = val
+            return val, "exact_pooled", counts
+
+    return float(np.clip(prior, 0.0, 0.999)), "prior", counts
+
+
+def _ld_match_units(
+    t: pd.DataFrame,
+    ld_tbl: LDTable | None,
+    *,
+    unit_col: str,
+    ld_r2_tag: float = 0.5,
+    z_signal: float = 4.0,
+) -> dict:
+    """Greedy 1-to-1 LD-proxy matching across units (`fold` or `est`) plus correlation inputs."""
+    t = t.reset_index(drop=True)
+    n = len(t)
+    empty_links = pd.DataFrame(columns=["z_a", "z_b", "vi_a", "vj_a"])
+    empty_tuples = pd.DataFrame(columns=["z_a", "z_b"])
+    if n == 0:
+        return {
+            "anchors": np.empty(0, dtype=np.int64),
+            "m_rep": np.empty(0, dtype=np.int64),
+            "zsum": np.empty(0, dtype=np.float64),
+            "groups": [],
+            "lo": np.empty(0, dtype=np.int64),
+            "hi": np.empty(0, dtype=np.int64),
+            "unit": np.empty(0, dtype=np.int64),
+            "z": np.empty(0, dtype=np.float64),
+            "links": empty_links,
+            "tuples": empty_tuples,
+            "signal_snps": np.empty(0, dtype=np.int64),
+            "n_proxy_pairs": 0,
+        }
+
+    lo = np.minimum(t["variant_i"].to_numpy(np.int64), t["variant_j"].to_numpy(np.int64))
+    hi = np.maximum(t["variant_i"].to_numpy(np.int64), t["variant_j"].to_numpy(np.int64))
+    unit = t[unit_col].to_numpy(np.int64)
+    z = t["z"].to_numpy(np.float64)
+
+    V = np.unique(np.r_[lo, hi])
+    if ld_tbl is not None and len(V) > 1:
+        vi_ld, vj_ld, r2_ld = ld_tbl.pairs_among(V, ld_r2_tag)
+    else:
+        vi_ld = np.empty(0, dtype=np.int64)
+        vj_ld = np.empty(0, dtype=np.int64)
+        r2_ld = np.empty(0, dtype=np.float32)
+
+    P = pd.DataFrame(
+        {
+            "v": np.r_[V, vi_ld, vj_ld],
+            "u": np.r_[V, vj_ld, vi_ld],
+            "r2": np.r_[np.ones(len(V), np.float32), r2_ld, r2_ld].astype(np.float32),
+        }
+    )
+    A = pd.DataFrame({"rid": np.arange(n, dtype=np.int64), "unit": unit, "a": lo, "b": hi})
+    E_df = A.merge(P.rename(columns={"v": "a", "u": "ua", "r2": "ra"}), on="a").merge(
+        P.rename(columns={"v": "b", "u": "ub", "r2": "rb"}), on="b"
+    )
+    E_df = E_df[E_df["ua"].to_numpy() != E_df["ub"].to_numpy()]
+    E_df = E_df.assign(
+        k=np.minimum(E_df["ua"].to_numpy(), E_df["ub"].to_numpy()),
+        l=np.maximum(E_df["ua"].to_numpy(), E_df["ub"].to_numpy()),
+    )
+    B = pd.DataFrame(
+        {"rid2": np.arange(n, dtype=np.int64), "unit2": unit, "k": lo, "l": hi, "z2": z}
+    )
+    M = E_df[["rid", "unit", "k", "l", "ra", "rb"]].merge(B, on=["k", "l"])
+    del E_df
+    M = M[M["unit"].to_numpy() != M["unit2"].to_numpy()]
+    M = M.assign(
+        rmin=np.minimum(M["ra"].to_numpy(), M["rb"].to_numpy()),
+        rsum=M["ra"].to_numpy() + M["rb"].to_numpy(),
+    )
+    M = M.sort_values(
+        ["rid", "unit2", "rmin", "rsum", "z2"],
+        ascending=[True, True, False, False, False],
+    ).drop_duplicates(["rid", "rid2"])
+
+    # Unordered non-exact LD links across distinct units (for `links_null`)
+    lk = M[M["rid"].to_numpy() < M["rid2"].to_numpy()]
+    lk = lk[
+        ~(
+            (lo[lk["rid"].to_numpy()] == lo[lk["rid2"].to_numpy()])
+            & (hi[lk["rid"].to_numpy()] == hi[lk["rid2"].to_numpy()])
+        )
+    ]
+    links = (
+        pd.DataFrame(
+            {
+                "z_a": z[lk["rid"].to_numpy()],
+                "z_b": z[lk["rid2"].to_numpy()],
+                "vi_a": lo[lk["rid"].to_numpy()],
+                "vj_a": hi[lk["rid"].to_numpy()],
+            }
+        )
+        if len(lk) > 0
+        else empty_links
+    )
+
+    # Exact shared-pair tuples across distinct units (for `exact_pooled`)
+    exact_df = pd.DataFrame({"variant_i": lo, "variant_j": hi, "unit": unit, "z": z})
+    multi_ex = exact_df[exact_df.duplicated(["variant_i", "variant_j"], keep=False)]
+    if len(multi_ex) > 0:
+        tup = multi_ex.merge(multi_ex, on=["variant_i", "variant_j"], suffixes=("_a", "_b"))
+        tup = tup[tup["unit_a"] < tup["unit_b"]][["z_a", "z_b"]].reset_index(drop=True)
+    else:
+        tup = empty_tuples
+
+    sig_mask = z > float(z_signal)
+    signal_snps = (
+        np.unique(np.r_[lo[sig_mask], hi[sig_mask]]).astype(np.int64)
+        if sig_mask.any()
+        else np.empty(0, dtype=np.int64)
+    )
+
+    used = np.zeros(n, dtype=bool)
+    has = np.zeros(n, dtype=bool)
+    m_rid = M["rid"].to_numpy(np.int64)
+    m_unit2 = M["unit2"].to_numpy(np.int64)
+    m_rid2 = M["rid2"].to_numpy(np.int64)
+    if len(m_rid) > 0:
+        has[m_rid] = True
+    starts = np.searchsorted(m_rid, np.arange(n + 1))
+
+    order = np.argsort(-z, kind="stable")
+    groups: list[list[int]] = []
+    for r in order:
+        if used[r]:
+            continue
+        used[r] = True
+        g = [int(r)]
+        if has[r]:
+            done = {int(unit[r])}
+            for q in range(starts[r], starts[r + 1]):
+                u2, r2_idx = int(m_unit2[q]), int(m_rid2[q])
+                if u2 in done or used[r2_idx]:
+                    continue
+                used[r2_idx] = True
+                done.add(u2)
+                g.append(r2_idx)
+        groups.append(g)
+
+    anchors = np.array([g[0] for g in groups], dtype=np.int64)
+    m_rep = np.array([len(g) for g in groups], dtype=np.int64)
+    zsum = np.array([z[g].sum() for g in groups], dtype=np.float64)
+    return {
+        "anchors": anchors,
+        "m_rep": m_rep,
+        "zsum": zsum,
+        "groups": groups,
+        "lo": lo,
+        "hi": hi,
+        "unit": unit,
+        "z": z,
+        "links": links,
+        "tuples": tup,
+        "signal_snps": signal_snps,
+        "n_proxy_pairs": int(len(vi_ld)),
+    }
+
+
+def _slot_eligibility_bitmask(
+    anchor_vi: np.ndarray,
+    anchor_vj: np.ndarray,
+    slot_ids: np.ndarray,
+    var_ids: np.ndarray,
+    n_slots: int,
+    ld_tbl: LDTable | None,
+    *,
+    ld_r2_tag: float,
+    ann: pd.DataFrame,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build exact LD-proxy eligibility bitmasks over `n_slots` units (`folds` or `(est, fold)`)."""
+    U = np.unique(np.r_[var_ids, anchor_vi.astype(np.int64), anchor_vj.astype(np.int64)])
+    n_U = len(U)
+    n_words = max((n_slots + 63) // 64, 1)
+
+    mv_u = np.searchsorted(U, var_ids)
+    word_idx = slot_ids >> 6
+    bit_mask = np.uint64(1) << (slot_ids & 63).astype(np.uint64)
+
+    bits_exact = np.zeros((n_U, n_words), dtype=np.uint64)
+    for w in range(n_words):
+        m = word_idx == w
+        if m.any():
+            np.bitwise_or.at(bits_exact[:, w], mv_u[m], bit_mask[m])
+
+    if ld_tbl is not None and n_U > 1:
+        vi_ld, vj_ld, _ = ld_tbl.pairs_among(U, ld_r2_tag)
+        ai = np.searchsorted(U, vi_ld)
+        bi = np.searchsorted(U, vj_ld)
+    else:
+        ai = np.empty(0, dtype=np.int64)
+        bi = np.empty(0, dtype=np.int64)
+
+    bits_tag = bits_exact.copy()
+    if len(ai) > 0:
+        for w in range(n_words):
+            np.bitwise_or.at(bits_tag[:, w], ai, bits_exact[bi, w])
+            np.bitwise_or.at(bits_tag[:, w], bi, bits_exact[ai, w])
+
+    ui = np.searchsorted(U, anchor_vi.astype(np.int64))
+    uj = np.searchsorted(U, anchor_vj.astype(np.int64))
+    both_bits = bits_tag[ui] & bits_tag[uj]
+    return both_bits, ui, uj, ai, bi, mv_u, U
+
+
+def _cis_close_rows(
+    anchor_vi: np.ndarray,
+    anchor_vj: np.ndarray,
+    ld_tbl: LDTable | None,
+    ann: pd.DataFrame,
+) -> np.ndarray:
+    meta = getattr(ld_tbl, "meta", None) or {}
+    window_bp = int(float(meta.get("window_kb", 1000.0)) * 1000.0)
+    chrom = ann["chr_name"].astype(str)
+    pos = ann["chr_position"].astype(np.int64)
+    ci = chrom.reindex(anchor_vi).to_numpy()
+    cj = chrom.reindex(anchor_vj).to_numpy()
+    pi = pos.reindex(anchor_vi).to_numpy()
+    pj = pos.reindex(anchor_vj).to_numpy()
+    return np.flatnonzero((ci == cj) & (np.abs(pi - pj) <= 2 * window_bp))
+
+
+def _fold_eligibility_counts(
+    anchor_vi: np.ndarray,
+    anchor_vj: np.ndarray,
+    mv_fold: np.ndarray,
+    mv_var: np.ndarray,
+    ld_tbl: LDTable | None,
+    *,
+    n_folds: int,
+    ld_r2_tag: float,
+    ann: pd.DataFrame,
+) -> np.ndarray:
+    """Count panel-eligible folds `E_ij^(b) in [1, n_folds]` for one estimator."""
+    K = max(int(n_folds), 1)
+    if len(anchor_vi) == 0:
+        return np.empty(0, dtype=np.int64)
+    if K <= 1 or len(mv_fold) == 0:
+        return np.ones(len(anchor_vi), dtype=np.int64)
+
+    both_bits, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
+        anchor_vi,
+        anchor_vj,
+        mv_fold.astype(np.int64),
+        mv_var.astype(np.int64),
+        K,
+        ld_tbl,
+        ld_r2_tag=ld_r2_tag,
+        ann=ann,
+    )
+    counts = np.zeros(len(anchor_vi), dtype=np.int64)
+    for w in range(both_bits.shape[1]):
+        counts += np.bitwise_count(both_bits[:, w]).astype(np.int64)
+
+    cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann)
+    if len(cis_close) > 0 and len(ai) > 0:
+        n_U = len(U)
+        src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
+        dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
+        ord_s = np.argsort(src, kind="mergesort")
+        src, dst = src[ord_s], dst[ord_s]
+        ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
+        panel_sets = [set(mv_u[mv_fold == f].tolist()) for f in range(K)]
+        for idx_row in cis_close:
+            u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
+            prox_a = dst[ptr[u_a] : ptr[u_a + 1]]
+            prox_b = dst[ptr[u_b] : ptr[u_b + 1]]
+            valid_f = 0
+            for f in range(K):
+                if not ((int(both_bits[idx_row, f >> 6]) >> (f & 63)) & 1):
+                    continue
+                pa = [x for x in prox_a if x in panel_sets[f]]
+                if not pa:
+                    continue
+                pb = [x for x in prox_b if x in panel_sets[f]]
+                if not pb:
+                    continue
+                if len(pa) == 1 and len(pb) == 1 and pa[0] == pb[0]:
+                    continue
+                valid_f += 1
+            counts[idx_row] = valid_f
+
+    return np.maximum(counts, 1)
+
+
+def _panel_eligibility_counts(
+    anchor_vi: np.ndarray,
+    anchor_vj: np.ndarray,
+    member_variants: pd.DataFrame,
+    ld_tbl: LDTable | None,
+    *,
+    n_folds: int,
+    n_names: int,
+    ld_r2_tag: float,
+    ann: pd.DataFrame,
+    min_eligible_folds: int = 1,
+) -> tuple[np.ndarray, int]:
+    """Compute `E_ij`: count of logical estimators with >= `min_eligible_folds` panel-eligible folds.
+
+    A fold `s` of estimator `e` is eligible for pair `(i, j)` iff its variant panel `V_{e,s}`
+    contains at least one variant `u in V_{e,s}` with `r^2(i, u) >= ld_r2_tag` and at least one
+    distinct variant `v in V_{e,s}` (`v != u`) with `r^2(j, v) >= ld_r2_tag`.
+    """
+    K = max(int(n_folds), 1)
+    n_names = max(int(n_names), 1)
+    req = min(max(int(min_eligible_folds), 1), K)
+    rounds = member_variants["estimator_idx"].to_numpy(dtype=np.int64) // n_names
+    mv_est = rounds // K
+    mv_fold = rounds % K
+    mv_var = member_variants["variant_idx"].to_numpy(dtype=np.int64)
+
+    ests = np.sort(np.unique(mv_est))
+    E = len(ests)
+    if len(anchor_vi) == 0:
+        return np.empty(0, dtype=np.int64), max(E, 1)
+    if E <= 1:
+        return np.ones(len(anchor_vi), dtype=np.int64), max(E, 1)
+
+    est_slot = np.searchsorted(ests, mv_est)
+
+    if req <= 1 or K == 1:
+        both_bits, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
+            anchor_vi,
+            anchor_vj,
+            est_slot,
+            mv_var,
+            E,
+            ld_tbl,
+            ld_r2_tag=ld_r2_tag,
+            ann=ann,
+        )
+        counts = np.zeros(len(anchor_vi), dtype=np.int64)
+        for w in range(both_bits.shape[1]):
+            counts += np.bitwise_count(both_bits[:, w]).astype(np.int64)
+
+        cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann)
+        if len(cis_close) > 0 and len(ai) > 0:
+            n_U = len(U)
+            src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
+            dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
+            ord_s = np.argsort(src, kind="mergesort")
+            src, dst = src[ord_s], dst[ord_s]
+            ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
+            panel_sets = [set(mv_u[est_slot == e].tolist()) for e in range(E)]
+            for idx_row in cis_close:
+                u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
+                prox_a = dst[ptr[u_a] : ptr[u_a + 1]]
+                prox_b = dst[ptr[u_b] : ptr[u_b + 1]]
+                valid_e = 0
+                for e in range(E):
+                    if not ((int(both_bits[idx_row, e >> 6]) >> (e & 63)) & 1):
+                        continue
+                    pa = [x for x in prox_a if x in panel_sets[e]]
+                    if not pa:
+                        continue
+                    pb = [x for x in prox_b if x in panel_sets[e]]
+                    if not pb:
+                        continue
+                    if len(pa) == 1 and len(pb) == 1 and pa[0] == pb[0]:
+                        continue
+                    valid_e += 1
+                counts[idx_row] = valid_e
+
+        return np.maximum(counts, 1), E
+
+    # Multi-fold eligibility (req >= 2): slot = est_slot * K + fold_id
+    n_slots = E * K
+    fold_slot = est_slot * K + mv_fold
+    both_bits, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
+        anchor_vi,
+        anchor_vj,
+        fold_slot,
+        mv_var,
+        n_slots,
+        ld_tbl,
+        ld_r2_tag=ld_r2_tag,
+        ann=ann,
+    )
+    counts = np.zeros(len(anchor_vi), dtype=np.int64)
+    for e in range(E):
+        hits = np.zeros(len(anchor_vi), dtype=np.int64)
+        base = e * K
+        for f in range(K):
+            s_idx = base + f
+            hits += ((both_bits[:, s_idx >> 6] >> np.uint64(s_idx & 63)) & np.uint64(1)).astype(
+                np.int64
+            )
+        counts += (hits >= req).astype(np.int64)
+
+    cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann)
+    if len(cis_close) > 0 and len(ai) > 0:
+        n_U = len(U)
+        src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
+        dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
+        ord_s = np.argsort(src, kind="mergesort")
+        src, dst = src[ord_s], dst[ord_s]
+        ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
+        panel_sets = [set(mv_u[fold_slot == s].tolist()) for s in range(n_slots)]
+        for idx_row in cis_close:
+            u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
+            prox_a = dst[ptr[u_a] : ptr[u_a + 1]]
+            prox_b = dst[ptr[u_b] : ptr[u_b + 1]]
+            valid_e = 0
+            for e in range(E):
+                base = e * K
+                valid_f = 0
+                for f in range(K):
+                    s_idx = base + f
+                    if not ((int(both_bits[idx_row, s_idx >> 6]) >> (s_idx & 63)) & 1):
+                        continue
+                    pa = [x for x in prox_a if x in panel_sets[s_idx]]
+                    if not pa:
+                        continue
+                    pb = [x for x in prox_b if x in panel_sets[s_idx]]
+                    if not pb:
+                        continue
+                    if len(pa) == 1 and len(pb) == 1 and pa[0] == pb[0]:
+                        continue
+                    valid_f += 1
+                    if valid_f >= req:
+                        break
+                if valid_f >= req:
+                    valid_e += 1
+            counts[idx_row] = valid_e
+
+    return np.maximum(counts, 1), E
+
+
 def fold_combine_strube(
     member_interactions: pd.DataFrame,
     ann: pd.DataFrame,
@@ -171,13 +700,27 @@ def fold_combine_strube(
     chi2: pd.Series,
     adjustment: Literal["chi2", "chi2_poly"] = "chi2",
     stat_col: str = "interact_values_rms",
-) -> tuple[pd.DataFrame, dict[int, float]]:
-    """Compute per-(estimator, fold) adjusted z-scores (`chi2` or `chi2_poly`) and combine folds via Strube."""
+    ld_tbl: LDTable | None = None,
+    member_variants: pd.DataFrame | None = None,
+    ld_r2_tag: float = 0.5,
+    min_fold_support: int = 2,
+    return_info: bool = False,
+) -> tuple[pd.DataFrame, dict[int, float]] | tuple[pd.DataFrame, dict[int, float], dict]:
+    """Compute per-(estimator, fold) adjusted z-scores and combine folds via LD-aware Strube.
+
+    Within each base estimator, folds are matched 1-to-1 via LD proxies (`r^2 >= ld_r2_tag` at both
+    endpoints, swap-symmetric), normalized over panel-eligible folds `E_ij^(b)` (from
+    `member_variants` + `ld_tbl`, or `n_folds` if `member_variants` is omitted), and filtered to
+    pairs matched in at least `min_fold_support` folds (default 2 when `n_folds > 1`). The fold
+    null correlation `rho_fold` is estimated once per trait via the shared 3-tier `_unified_rho`
+    rule pooled across all estimators' fold pairs (prior `FOLD_RHO_PRIOR = 0.6`).
+    """
     if adjustment not in ("chi2", "chi2_poly"):
         raise ValueError(f"adjustment must be 'chi2' or 'chi2_poly', got {adjustment!r}")
     adjust_fn = adjust_chi2 if adjustment == "chi2" else adjust_chi2_poly
     K = max(int(n_folds), 1)
     n_names = max(int(n_names), 1)
+    min_req = min(max(int(min_fold_support), 1), K)
 
     vi_raw = member_interactions["variant_i"].to_numpy(dtype=np.int64)
     vj_raw = member_interactions["variant_j"].to_numpy(dtype=np.int64)
@@ -196,9 +739,11 @@ def fold_combine_strube(
         }
     )
     work = work[np.isfinite(work["stat"]) & (work["stat"] > 0.0)]
+    empty_cols = ["est", "variant_i", "variant_j", "z", "n_folds", "n_eligible_folds", "n_exact"]
     if work.empty:
-        empty = pd.DataFrame(columns=["est", "variant_i", "variant_j", "z", "n_folds", "n_exact"])
-        return empty, {}
+        empty = pd.DataFrame(columns=empty_cols)
+        info = {"rho_fold": 0.0, "rho_method_used": "empty", "min_fold_support": int(min_req)}
+        return (empty, {}, info) if return_info else (empty, {})
 
     fold_frames = []
     for (est_id, fold_id), grp in work.groupby(["est", "fold"], sort=True):
@@ -208,255 +753,138 @@ def fold_combine_strube(
             adj[["variant_i", "variant_j", "z"]].assign(est=int(est_id), fold=int(fold_id))
         )
     fz = pd.concat(fold_frames, ignore_index=True)
-    chrom_ser = ann["chr_name"].astype(str)
 
-    parts = []
-    rho_fold: dict[int, float] = {}
-    for est_id, fz_e in fz.groupby("est", sort=True):
-        est_int = int(est_id)
-        if K == 1:
+    if K == 1:
+        parts = []
+        rho_fold: dict[int, float] = {}
+        for est_id, fz_e in fz.groupby("est", sort=True):
+            est_int = int(est_id)
             rho_fold[est_int] = 0.0
             part = fz_e[["variant_i", "variant_j", "z"]].copy()
             part.insert(0, "est", est_int)
             part["n_folds"] = 1
+            part["n_eligible_folds"] = 1
             part["n_exact"] = 1
             parts.append(part.reset_index(drop=True))
+        out = pd.concat(parts, ignore_index=True)
+        info = {"rho_fold": 0.0, "rho_method_used": "single_fold", "min_fold_support": 1}
+        return (out, rho_fold, info) if return_info else (out, rho_fold)
+
+    mv_by_est: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    if member_variants is not None and len(member_variants) > 0:
+        mv_rounds = member_variants["estimator_idx"].to_numpy(dtype=np.int64) // n_names
+        mv_est = mv_rounds // K
+        mv_fold = mv_rounds % K
+        mv_var = member_variants["variant_idx"].to_numpy(dtype=np.int64)
+        mv_df = pd.DataFrame({"est": mv_est, "fold": mv_fold, "v": mv_var})
+        for e_id, g_df in mv_df.groupby("est", sort=False):
+            mv_by_est[int(e_id)] = (
+                g_df["fold"].to_numpy(dtype=np.int64),
+                g_df["v"].to_numpy(dtype=np.int64),
+            )
+
+    staged = []
+    all_links = []
+    all_tuples = []
+    all_signals = []
+    for est_id, fz_e in fz.groupby("est", sort=True):
+        est_int = int(est_id)
+        res = _ld_match_units(fz_e, ld_tbl, unit_col="fold", ld_r2_tag=ld_r2_tag)
+        if len(res["links"]) > 0:
+            all_links.append(res["links"])
+        if len(res["tuples"]) > 0:
+            all_tuples.append(res["tuples"])
+        if len(res["signal_snps"]) > 0:
+            all_signals.append(res["signal_snps"])
+        staged.append((est_int, res))
+
+    chrom = ann["chr_name"].astype(str)
+    pos = ann["chr_position"].astype(np.int64)
+    pooled_links = (
+        pd.concat(all_links, ignore_index=True)
+        if all_links
+        else pd.DataFrame(columns=["z_a", "z_b", "vi_a", "vj_a"])
+    )
+    pooled_tuples = (
+        pd.concat(all_tuples, ignore_index=True)
+        if all_tuples
+        else pd.DataFrame(columns=["z_a", "z_b"])
+    )
+    pooled_signal = (
+        np.unique(np.concatenate(all_signals)).astype(np.int64)
+        if all_signals
+        else np.empty(0, dtype=np.int64)
+    )
+    rho_fold_val, rho_method_used, rho_counts = _unified_rho(
+        pooled_links,
+        pooled_tuples,
+        pooled_signal,
+        prior=FOLD_RHO_PRIOR,
+        chrom=chrom,
+        pos=pos,
+    )
+
+    parts = []
+    rho_fold = {}
+    n_before_filter = 0
+    n_after_filter = 0
+    for est_int, res in staged:
+        rho_fold[est_int] = float(rho_fold_val)
+        anchors = res["anchors"]
+        if len(anchors) == 0:
             continue
+        anchor_vi = res["lo"][anchors]
+        anchor_vj = res["hi"][anchors]
+        m_rep = res["m_rep"]
+        zsum = res["zsum"]
 
-        exact = fz_e.pivot_table(
-            index=["variant_i", "variant_j"], columns="fold", values="z", aggfunc="first"
-        ).reindex(columns=range(K))
-        pairs = exact.index
-        Z = exact.to_numpy(dtype=np.float64)
+        if est_int in mv_by_est:
+            mv_f, mv_v = mv_by_est[est_int]
+            e_elig = _fold_eligibility_counts(
+                anchor_vi,
+                anchor_vj,
+                mv_f,
+                mv_v,
+                ld_tbl,
+                n_folds=K,
+                ld_r2_tag=ld_r2_tag,
+                ann=ann,
+            )
+            e_denom = np.maximum(e_elig, m_rep)
+        else:
+            e_denom = np.full(len(anchors), K, dtype=np.int64)
 
-        p_vi = pairs.get_level_values(0).to_numpy()
-        p_vj = pairs.get_level_values(1).to_numpy()
-        unlinked = chrom_ser.reindex(p_vi).to_numpy() != chrom_ser.reindex(p_vj).to_numpy()
-
-        cs = []
-        for a in range(K):
-            for b in range(a + 1, K):
-                both = np.isfinite(Z[:, a]) & np.isfinite(Z[:, b])
-                m_unl = both & unlinked
-                mask = m_unl if int(m_unl.sum()) > 10 else both
-                if int(mask.sum()) > 10:
-                    rs = spearmanr(Z[mask, a], Z[mask, b]).statistic
-                    cs.append(_spearman_to_pearson(rs))
-        rho = float(np.clip(np.nanmedian(cs), 0.0, 0.999)) if cs else 0.0
-        rho_fold[est_int] = rho
-
-        Zs = np.where(np.isnan(Z), 0.0, Z)
-        denom = np.sqrt(K + K * (K - 1) * rho)
+        denom = np.sqrt(e_denom + e_denom * (e_denom - 1) * rho_fold_val)
         part = pd.DataFrame(
             {
                 "est": est_int,
-                "variant_i": p_vi,
-                "variant_j": p_vj,
-                "z": Zs.sum(axis=1) / denom,
-                "n_folds": (~np.isnan(Z)).sum(axis=1),
-                "n_exact": (~np.isnan(Z)).sum(axis=1),
+                "variant_i": anchor_vi,
+                "variant_j": anchor_vj,
+                "z": zsum / denom,
+                "z_anchor": res["z"][anchors],
+                "n_folds": m_rep,
+                "n_eligible_folds": e_denom,
+                "n_exact": m_rep,
             }
         )
-        for k in range(K):
-            part[f"zx_{k}"] = Z[:, k]
-        parts.append(part)
+        n_before_filter += len(part)
+        if min_req > 1:
+            part = part[part["n_folds"].to_numpy(dtype=np.int64) >= min_req].reset_index(drop=True)
+        n_after_filter += len(part)
+        if len(part) > 0:
+            parts.append(part)
 
-    return pd.concat(parts, ignore_index=True), rho_fold
-
-
-def _estimate_rho_est(
-    t: pd.DataFrame,
-    links: pd.DataFrame | None,
-    *,
-    chrom: pd.Series,
-    pos: pd.Series,
-    z_null: float = 1.96,
-    z_signal: float = 4.0,
-    unlinked_kb: float = 1000.0,
-    min_links: int = 500,
-) -> tuple[float, str, dict]:
-    """Estimate cross-estimator null correlation `rho_est` via null-filtered Spearman-sin."""
-    multi = t[t.duplicated(["variant_i", "variant_j"], keep=False)][
-        ["variant_i", "variant_j", "est", "z"]
-    ]
-    tup = multi.merge(multi, on=["variant_i", "variant_j"], suffixes=("_a", "_b"))
-    tup = tup[tup["est_a"] < tup["est_b"]]
-
-    signal_snps = np.unique(t.loc[t["z"] > z_signal, ["variant_i", "variant_j"]].to_numpy())
-
-    def _unlinked_to_signal(vi: np.ndarray, vj: np.ndarray) -> np.ndarray:
-        if len(signal_snps) == 0 or len(vi) == 0:
-            return np.ones(len(vi), dtype=bool)
-        sc = chrom.reindex(signal_snps).to_numpy()
-        sp = pos.reindex(signal_snps).to_numpy(dtype=np.int64)
-        ok = np.ones(len(vi), dtype=bool)
-        for v in (vi, vj):
-            vc = chrom.reindex(v).to_numpy()
-            vp = pos.reindex(v).to_numpy(dtype=np.int64)
-            df = pd.DataFrame({"c": vc, "p": vp, "k": np.arange(len(v))})
-            for c, g in df.groupby("c"):
-                sps = np.sort(sp[sc == c])
-                if len(sps) == 0:
-                    continue
-                gp = g["p"].to_numpy()
-                k = np.searchsorted(sps, gp)
-                lo_d = np.abs(gp - sps[np.clip(k - 1, 0, len(sps) - 1)])
-                hi_d = np.abs(sps[np.clip(k, 0, len(sps) - 1)] - gp)
-                ok[g["k"].to_numpy()[np.minimum(lo_d, hi_d) <= unlinked_kb * 1000.0]] = False
-        return ok
-
-    za = tup["z_a"].to_numpy(dtype=np.float64)
-    zb = tup["z_b"].to_numpy(dtype=np.float64)
-    nul = (
-        (np.abs(za) < z_null)
-        & (np.abs(zb) < z_null)
-        & _unlinked_to_signal(tup["variant_i"].to_numpy(), tup["variant_j"].to_numpy())
-    )
-    rhos: dict[str, float | int] = {
-        "n_exact_tuples": int(len(tup)),
-        "n_null_tuples": int(nul.sum()),
-        "spearman": (
-            max(_spearman_to_pearson(spearmanr(za, zb).statistic), 0.0) if len(tup) > 10 else 0.0
-        ),
-        "spearman_null": (
-            max(_spearman_to_pearson(spearmanr(za[nul], zb[nul]).statistic), 0.0)
-            if int(nul.sum()) > 10
-            else 0.0
-        ),
+    out = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=empty_cols)
+    info = {
+        "rho_fold": float(rho_fold_val),
+        "rho_method_used": rho_method_used,
+        "rho_counts": rho_counts,
+        "ld_r2_tag": float(ld_r2_tag),
+        "min_fold_support": int(min_req),
+        "n_groups_before_filter": int(n_before_filter),
+        "n_groups_after_filter": int(n_after_filter),
     }
-
-    if links is not None and len(links) > 0:
-        la = links["z_a"].to_numpy(dtype=np.float64)
-        lb = links["z_b"].to_numpy(dtype=np.float64)
-        lnul = (
-            (np.abs(la) < z_null)
-            & (np.abs(lb) < z_null)
-            & _unlinked_to_signal(links["vi_a"].to_numpy(), links["vj_a"].to_numpy())
-        )
-        rhos["n_link_tuples"] = int(len(links))
-        rhos["n_link_null"] = int(lnul.sum())
-        if int(lnul.sum()) >= min_links:
-            val = max(_spearman_to_pearson(spearmanr(la[lnul], lb[lnul]).statistic), 0.0)
-            rhos["links_spearman_null"] = val
-            return float(np.clip(val, 0.0, 0.999)), "links_spearman_null", rhos
-        if int(lnul.sum()) > 20:
-            rhos["links_spearman_null_small"] = max(
-                _spearman_to_pearson(spearmanr(la[lnul], lb[lnul]).statistic), 0.0
-            )
-
-    if int(nul.sum()) >= 50:
-        return float(np.clip(float(rhos["spearman_null"]), 0.0, 0.999)), "spearman_null", rhos
-    if links is not None and (len(tup) + len(links)) > 10:
-        all_a = np.r_[za, links["z_a"].to_numpy(dtype=np.float64)]
-        all_b = np.r_[zb, links["z_b"].to_numpy(dtype=np.float64)]
-        val = max(_spearman_to_pearson(spearmanr(all_a, all_b).statistic), 0.0)
-        rhos["combined_spearman"] = val
-        return float(np.clip(val, 0.0, 0.999)), "combined_spearman", rhos
-    if len(tup) > 10:
-        return float(np.clip(float(rhos["spearman"]), 0.0, 0.999)), "spearman", rhos
-    return 0.0, "zero_fallback", rhos
-
-
-def _panel_eligibility_counts(
-    anchor_vi: np.ndarray,
-    anchor_vj: np.ndarray,
-    member_variants: pd.DataFrame,
-    ld_tbl: LDTable,
-    *,
-    n_folds: int,
-    n_names: int,
-    ld_r2_tag: float,
-    ann: pd.DataFrame,
-) -> tuple[np.ndarray, int]:
-    """Compute `E_ij`: count of logical estimators whose panel has distinct LD tags for `(i, j)`.
-
-    An estimator `e` is eligible for pair `(i, j)` iff its variant subset `V_e` contains
-    at least one variant `u in V_e` with `r^2(i, u) >= ld_r2_tag` and at least one variant
-    `v in V_e` (`v != u`) with `r^2(j, v) >= ld_r2_tag`.
-    """
-    K = max(int(n_folds), 1)
-    n_names = max(int(n_names), 1)
-    mv_est = (member_variants["estimator_idx"].to_numpy(dtype=np.int64) // n_names) // K
-    mv_var = member_variants["variant_idx"].to_numpy(dtype=np.int64)
-
-    ests = np.sort(np.unique(mv_est))
-    E = len(ests)
-    if E <= 1:
-        return np.ones(len(anchor_vi), dtype=np.int64), max(E, 1)
-
-    est_slot = np.searchsorted(ests, mv_est)
-    U = np.unique(np.r_[mv_var, anchor_vi.astype(np.int64), anchor_vj.astype(np.int64)])
-    n_U = len(U)
-    n_words = (E + 63) // 64
-
-    mv_u = np.searchsorted(U, mv_var)
-    word_idx = est_slot >> 6
-    bit_mask = np.uint64(1) << (est_slot & 63).astype(np.uint64)
-
-    bits_exact = np.zeros((n_U, n_words), dtype=np.uint64)
-    for w in range(n_words):
-        m = word_idx == w
-        if m.any():
-            np.bitwise_or.at(bits_exact[:, w], mv_u[m], bit_mask[m])
-
-    vi_ld, vj_ld, _ = ld_tbl.pairs_among(U, ld_r2_tag)
-    ai = np.searchsorted(U, vi_ld)
-    bi = np.searchsorted(U, vj_ld)
-
-    bits_tag = bits_exact.copy()
-    if len(ai) > 0:
-        for w in range(n_words):
-            np.bitwise_or.at(bits_tag[:, w], ai, bits_exact[bi, w])
-            np.bitwise_or.at(bits_tag[:, w], bi, bits_exact[ai, w])
-
-    ui = np.searchsorted(U, anchor_vi.astype(np.int64))
-    uj = np.searchsorted(U, anchor_vj.astype(np.int64))
-    both_bits = bits_tag[ui] & bits_tag[uj]
-
-    # Popcount uint64 bitmasks across words
-    counts = np.zeros(len(anchor_vi), dtype=np.int64)
-    for w in range(n_words):
-        counts += np.bitwise_count(both_bits[:, w]).astype(np.int64)
-
-    # Guard against cis single-SNP collision where P_e(i) == P_e(j) == {u} (only possible within 2 * window_bp)
-    meta = getattr(ld_tbl, "meta", None) or {}
-    window_bp = int(float(meta.get("window_kb", 1000.0)) * 1000.0)
-    chrom = ann["chr_name"].astype(str)
-    pos = ann["chr_position"].astype(np.int64)
-    ci = chrom.reindex(anchor_vi).to_numpy()
-    cj = chrom.reindex(anchor_vj).to_numpy()
-    pi = pos.reindex(anchor_vi).to_numpy()
-    pj = pos.reindex(anchor_vj).to_numpy()
-    cis_close = np.flatnonzero((ci == cj) & (np.abs(pi - pj) <= 2 * window_bp))
-    if len(cis_close) > 0 and len(ai) > 0:
-        # Build CSR of LD proxies in U (including self) only when close cis anchors exist
-        src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
-        dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
-        ord_s = np.argsort(src, kind="mergesort")
-        src, dst = src[ord_s], dst[ord_s]
-        ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
-        # Exact panel membership lookup per (u_idx, e_slot)
-        panel_sets = [set(mv_u[est_slot == e].tolist()) for e in range(E)]
-        for idx_row in cis_close:
-            u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
-            prox_a = dst[ptr[u_a] : ptr[u_a + 1]]
-            prox_b = dst[ptr[u_b] : ptr[u_b + 1]]
-            valid_e = 0
-            for e in range(E):
-                if not ((int(both_bits[idx_row, e >> 6]) >> (e & 63)) & 1):
-                    continue
-                pa = [x for x in prox_a if x in panel_sets[e]]
-                if not pa:
-                    continue
-                pb = [x for x in prox_b if x in panel_sets[e]]
-                if not pb:
-                    continue
-                if len(pa) == 1 and len(pb) == 1 and pa[0] == pb[0]:
-                    continue
-                valid_e += 1
-            counts[idx_row] = valid_e
-
-    return np.maximum(counts, 1), E
+    return (out, rho_fold, info) if return_info else (out, rho_fold)
 
 
 def pool_estimators_ld(
@@ -468,106 +896,37 @@ def pool_estimators_ld(
     n_folds: int,
     n_names: int,
     ld_r2_tag: float = 0.5,
+    min_fold_support: int = 2,
 ) -> tuple[pd.DataFrame, float, dict]:
-    """Pool fold-level `Z_e` across panel-eligible estimators via LD-matched Strube."""
+    """Pool estimator-level `Z_e` across panel-eligible estimators via LD-aware Strube."""
     t = t.reset_index(drop=True)
     if t.empty:
         return t.copy(), 0.0, {"rho_est": 0.0, "n_groups": 0}
 
-    lo = np.minimum(t["variant_i"].to_numpy(np.int64), t["variant_j"].to_numpy(np.int64))
-    hi = np.maximum(t["variant_i"].to_numpy(np.int64), t["variant_j"].to_numpy(np.int64))
-    est = t["est"].to_numpy(np.int64)
-    z = t["z"].to_numpy(np.float64)
-
-    V = np.unique(np.r_[lo, hi])
-    vi_ld, vj_ld, r2_ld = ld_tbl.pairs_among(V, ld_r2_tag)
-
-    P = pd.DataFrame(
-        {
-            "v": np.r_[V, vi_ld, vj_ld],
-            "u": np.r_[V, vj_ld, vi_ld],
-            "r2": np.r_[np.ones(len(V), np.float32), r2_ld, r2_ld].astype(np.float32),
-        }
-    )
-    A = pd.DataFrame({"rid": np.arange(len(t)), "est": est, "a": lo, "b": hi})
-    E_df = A.merge(P.rename(columns={"v": "a", "u": "ua", "r2": "ra"}), on="a").merge(
-        P.rename(columns={"v": "b", "u": "ub", "r2": "rb"}), on="b"
-    )
-    E_df = E_df[E_df["ua"].to_numpy() != E_df["ub"].to_numpy()]
-    E_df = E_df.assign(
-        k=np.minimum(E_df["ua"].to_numpy(), E_df["ub"].to_numpy()),
-        l=np.maximum(E_df["ua"].to_numpy(), E_df["ub"].to_numpy()),
-    )
-    B = pd.DataFrame({"rid2": np.arange(len(t)), "est2": est, "k": lo, "l": hi, "z2": z})
-    M = E_df[["rid", "est", "k", "l", "ra", "rb"]].merge(B, on=["k", "l"])
-    del E_df
-    M = M[M["est"].to_numpy() != M["est2"].to_numpy()]
-    M = M.assign(
-        rmin=np.minimum(M["ra"].to_numpy(), M["rb"].to_numpy()),
-        rsum=M["ra"].to_numpy() + M["rb"].to_numpy(),
-    )
-    M = M.sort_values(
-        ["rid", "est2", "rmin", "rsum", "z2"],
-        ascending=[True, True, False, False, False],
-    ).drop_duplicates(["rid", "rid2"])
-
-    lk = M[M["rid"].to_numpy() < M["rid2"].to_numpy()]
-    lk = lk[
-        ~(
-            (lo[lk["rid"].to_numpy()] == lo[lk["rid2"].to_numpy()])
-            & (hi[lk["rid"].to_numpy()] == hi[lk["rid2"].to_numpy()])
-        )
-    ]
-    links = (
-        pd.DataFrame(
-            {
-                "z_a": z[lk["rid"].to_numpy()],
-                "z_b": z[lk["rid2"].to_numpy()],
-                "vi_a": lo[lk["rid"].to_numpy()],
-                "vj_a": hi[lk["rid"].to_numpy()],
-            }
-        )
-        if len(lk) > 0
-        else None
-    )
-
+    res = _ld_match_units(t, ld_tbl, unit_col="est", ld_r2_tag=ld_r2_tag)
     chrom = ann["chr_name"].astype(str)
     pos = ann["chr_position"].astype(np.int64)
-    rho_est, rho_method_used, rhos = _estimate_rho_est(t, links, chrom=chrom, pos=pos)
+    rho_est, rho_method_used, rho_counts = _unified_rho(
+        res["links"],
+        res["tuples"],
+        res["signal_snps"],
+        prior=EST_RHO_PRIOR,
+        chrom=chrom,
+        pos=pos,
+    )
 
-    used = np.zeros(len(t), dtype=bool)
-    has = np.zeros(len(t), dtype=bool)
-    m_rid = M["rid"].to_numpy(np.int64)
-    m_est2 = M["est2"].to_numpy(np.int64)
-    m_rid2 = M["rid2"].to_numpy(np.int64)
-    if len(m_rid) > 0:
-        has[m_rid] = True
-    starts = np.searchsorted(m_rid, np.arange(len(t) + 1))
-
-    order = np.argsort(-z, kind="stable")
-    groups: list[list[int]] = []
-    for r in order:
-        if used[r]:
-            continue
-        used[r] = True
-        g = [int(r)]
-        if has[r]:
-            done = {int(est[r])}
-            for q in range(starts[r], starts[r + 1]):
-                e2, r2_idx = int(m_est2[q]), int(m_rid2[q])
-                if e2 in done or used[r2_idx]:
-                    continue
-                used[r2_idx] = True
-                done.add(e2)
-                g.append(r2_idx)
-        groups.append(g)
-
-    anchors = np.array([g[0] for g in groups], dtype=np.int64)
-    m_rep = np.array([len(g) for g in groups], dtype=np.int64)
-    zsum = np.array([z[g].sum() for g in groups], dtype=np.float64)
+    anchors = res["anchors"]
+    m_rep = res["m_rep"]
+    zsum = res["zsum"]
+    lo = res["lo"]
+    hi = res["hi"]
+    est = res["unit"]
+    z = res["z"]
+    groups = res["groups"]
 
     anchor_vi = lo[anchors]
     anchor_vj = hi[anchors]
+    min_elig_folds = min(max(int(min_fold_support), 1), max(int(n_folds), 1))
     e_elig, n_total_est = _panel_eligibility_counts(
         anchor_vi,
         anchor_vj,
@@ -577,6 +936,7 @@ def pool_estimators_ld(
         n_names=n_names,
         ld_r2_tag=ld_r2_tag,
         ann=ann,
+        min_eligible_folds=min_elig_folds,
     )
     e_denom = np.maximum(e_elig, m_rep)
     denom = np.sqrt(e_denom + e_denom * (e_denom - 1) * rho_est)
@@ -603,13 +963,14 @@ def pool_estimators_ld(
     info = {
         "ld_r2_tag": float(ld_r2_tag),
         "n_total_estimators": int(n_total_est),
+        "min_eligible_folds": int(min_elig_folds),
         "rho_method_used": rho_method_used,
         "rho_est": float(rho_est),
-        "rho_estimates": rhos,
+        "rho_counts": rho_counts,
         "n_tests_in": int(len(t)),
         "n_groups": int(len(groups)),
         "n_multi_est": int(multi.sum()),
-        "n_proxy_pairs": int(len(vi_ld)),
+        "n_proxy_pairs": int(res["n_proxy_pairs"]),
     }
     return out, float(rho_est), info
 
@@ -688,9 +1049,10 @@ def select_interactions_from_tables(
     n_names: int = 1,
     sumstats: str | Path | None = None,
     adjustment: Literal["chi2", "chi2_poly"] = "chi2",
-    fdr: float = 0.1,
+    fdr: float = 0.05,
     ld_r2_tag: float = 0.5,
-    cis_r2: float = 0.01,
+    min_fold_support: int = 2,
+    cis_r2: float = 0.1,
     cis_kb: float = 250.0,
     clump_r2: float = 0.1,
     clump_kb: float = 250.0,
@@ -698,7 +1060,7 @@ def select_interactions_from_tables(
     top_k_columns: int = 300,
     out_dir: str | Path | None = None,
 ) -> dict:
-    """Run the complete Strube + LD-pooled vID interaction discovery pipeline on in-memory tables."""
+    """Run the complete unified LD-aware Strube vID interaction discovery pipeline."""
     if adjustment not in ("chi2", "chi2_poly"):
         raise ValueError(f"adjustment must be 'chi2' or 'chi2_poly', got {adjustment!r}")
     if bh_scope not in ("track", "all"):
@@ -707,13 +1069,18 @@ def select_interactions_from_tables(
     ld_tbl = ld_table if isinstance(ld_table, LDTable) else LDTable(ld_table)
     chi2 = snp_chi2(annotation_df, sumstats)
 
-    fold_tbl, rho_fold = fold_combine_strube(
+    fold_tbl, rho_fold, fold_info = fold_combine_strube(
         member_interactions,
         annotation_df,
         n_folds=n_folds,
         n_names=n_names,
         chi2=chi2,
         adjustment=adjustment,
+        ld_tbl=ld_tbl,
+        member_variants=member_variants,
+        ld_r2_tag=ld_r2_tag,
+        min_fold_support=min_fold_support,
+        return_info=True,
     )
     pooled, rho_est, ld_pool_info = pool_estimators_ld(
         fold_tbl,
@@ -723,6 +1090,7 @@ def select_interactions_from_tables(
         n_folds=n_folds,
         n_names=n_names,
         ld_r2_tag=ld_r2_tag,
+        min_fold_support=min_fold_support,
     )
 
     if pooled.empty:
@@ -750,8 +1118,15 @@ def select_interactions_from_tables(
         summary = {
             "adjustment": adjustment,
             "n_folds": int(max(n_folds, 1)),
-            "rho_fold": rho_fold,
+            "min_fold_support": int(min(max(int(min_fold_support), 1), max(int(n_folds), 1))),
+            "rho_fold": {str(k): float(v) for k, v in rho_fold.items()},
+            "fold_pool": fold_info,
             "rho_est": 0.0,
+            "ld_r2_tag": float(ld_r2_tag),
+            "cis_r2": float(cis_r2),
+            "cis_kb": float(cis_kb),
+            "clump_r2": float(clump_r2),
+            "clump_kb": float(clump_kb),
             "fdr": float(fdr),
             "bh_scope": bh_scope,
             "n_tests_trans": 0,
@@ -835,7 +1210,9 @@ def select_interactions_from_tables(
     summary = {
         "adjustment": adjustment,
         "n_folds": int(max(n_folds, 1)),
+        "min_fold_support": int(min(max(int(min_fold_support), 1), max(int(n_folds), 1))),
         "rho_fold": {str(k): float(v) for k, v in rho_fold.items()},
+        "fold_pool": fold_info,
         "rho_est": float(rho_est),
         "ld_r2_tag": float(ld_r2_tag),
         "cis_r2": float(cis_r2),
@@ -888,6 +1265,7 @@ def select_interactions_from_tables(
             "n_est",
             "n_eligible",
             "n_folds",
+            "n_eligible_folds",
             "n_support",
             "pair_r2",
             "cis",
@@ -921,9 +1299,10 @@ def select_interactions(
     *,
     sumstats: str | Path | None = None,
     adjustment: Literal["chi2", "chi2_poly"] = "chi2",
-    fdr: float = 0.1,
+    fdr: float = 0.05,
     ld_r2_tag: float = 0.5,
-    cis_r2: float = 0.01,
+    min_fold_support: int = 2,
+    cis_r2: float = 0.1,
     cis_kb: float = 250.0,
     clump_r2: float = 0.1,
     clump_kb: float = 250.0,
@@ -931,7 +1310,7 @@ def select_interactions(
     top_k_columns: int = 300,
     out_name: str = "selection",
 ) -> dict:
-    """Run Strube + LD-pooled vID selection on a saved GenomEn run directory."""
+    """Run unified LD-aware Strube vID selection on a saved GenomEn run directory."""
     import yaml
 
     run_path = Path(run_dir)
@@ -965,6 +1344,7 @@ def select_interactions(
         adjustment=adjustment,
         fdr=fdr,
         ld_r2_tag=ld_r2_tag,
+        min_fold_support=min_fold_support,
         cis_r2=cis_r2,
         cis_kb=cis_kb,
         clump_r2=clump_r2,

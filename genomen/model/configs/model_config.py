@@ -247,8 +247,18 @@ class GenoConfig:
     fold_shared_features: bool = field(
         default=True,
         metadata={
-            "help": "With sample_folds > 1 and k_best feature selection: select features once per estimator "
-            "group on training data so all K fold fits share the same variant set."
+            "help": "With sample_folds > 1 and k_best / clump_r2 feature selection: run chunked marginal "
+            "feature selection (and optional LD clumping) via fold_select_controls ('fit' selects per fold "
+            "on its own training rows without held-out label leakage; 'batch'/'all' share one panel across folds)."
+        },
+    )
+    fold_select_controls: Literal["fit", "batch", "all"] = field(
+        default="fit",
+        metadata={
+            "help": "Individuals used for chunked marginal feature selection when fold_shared_features=True: "
+            "'fit' (default) selects per fold strictly on that fold fit's own training rows (no held-out fold "
+            "leakage); 'batch' selects once per estimator on its pre-split batch; 'all' selects once per "
+            "estimator across all training individuals."
         },
     )
     fold_resample_controls: bool = field(

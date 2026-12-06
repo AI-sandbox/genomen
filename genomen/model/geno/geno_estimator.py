@@ -497,18 +497,26 @@ class GenoEstimator:
         self._fold_ids = pd.Series(folds, index=idx, name="fold")
         return self._fold_ids
 
-    def _clump_sampling(self, group: int, score: npt.NDArray) -> dict:
+    def _clump_sampling(self, group: int | tuple[int, int], score: npt.NDArray) -> dict:
         if getattr(self.cfg, "clump_select", "sample") != "sample":
             return {}
+        if isinstance(group, tuple):
+            seed = (
+                int(self.train_cfg.seed)
+                + 7_901 * (int(group[0]) + 1)
+                + 104_729 * (int(group[1]) + 1)
+            )
+        else:
+            seed = int(self.train_cfg.seed) + 7_901 * (int(group) + 1)
         return {
             "weights": np.clip(np.asarray(score, dtype=np.float64), 0.0, None),
-            "seed": int(self.train_cfg.seed) + 7_901 * (int(group) + 1),
+            "seed": seed,
         }
 
     def _clump_selection(
         self,
         train_data: DataSet,
-        group: int,
+        group: int | tuple[int, int],
         variant_idxs: npt.NDArray,
         order: npt.NDArray,
         k: int,
@@ -568,17 +576,65 @@ class GenoEstimator:
         self._logger.info(f"[clump] estimator {group}: {stats_dict}")
         return np.sort(variant_idxs[kept_arr])
 
-    def _group_features(
-        self, train_data: DataSet, group: int, variant_idxs: npt.NDArray
+    def _score_variants_on_rows(
+        self,
+        train_data: DataSet,
+        rows: npt.NDArray,
+        variant_idxs: npt.NDArray,
+        chunk_size: int = 5_000,
     ) -> npt.NDArray:
-        """Select (and optionally LD-clump) the shared feature set for all K folds of `group`."""
+        """Compute marginal |corr(genotype, y)| strictly on `rows` in bounded-memory chunks."""
+        rows_u = np.unique(np.asarray(rows, dtype=np.uint32))
+        y_raw, _, residuals, _ = train_data.phenotype[rows_u]
+        y = np.asarray(
+            residuals if (self.cfg.use_resids and residuals is not None) else y_raw,
+            dtype=np.float64,
+        )
+        yc = y - y.mean()
+        y_norm = float(np.sqrt(np.dot(yc, yc)))
+        score = np.zeros(len(variant_idxs), dtype=np.float64)
+        if y_norm <= 0.0 or len(rows_u) < 2 or len(variant_idxs) == 0:
+            return score
+        yc32 = yc.astype(np.float32)
+        v_arr = np.asarray(variant_idxs, dtype=np.uint32)
+        for s0 in range(0, len(v_arr), chunk_size):
+            X_raw, _ = train_data.genotype[rows_u, v_arr[s0 : s0 + chunk_size]]
+            X = X_raw.astype(np.float32, copy=True)
+            miss = X < 0
+            if miss.any():
+                valid = ~miss
+                n_obs = valid.sum(axis=0, dtype=np.int64)
+                sums = np.where(valid, X, np.float32(0.0)).sum(axis=0, dtype=np.float64)
+                means = np.where(n_obs > 0, sums / np.maximum(n_obs, 1), 0.0).astype(np.float32)
+                X = np.where(miss, means[None, :], X)
+            X -= X.mean(axis=0, keepdims=True)
+            num = yc32 @ X
+            ssx = np.einsum("ij,ij->j", X, X, dtype=np.float64)
+            den = np.sqrt(np.maximum(ssx, 0.0)) * y_norm
+            score[s0 : s0 + chunk_size] = np.abs(
+                np.where(den > 0.0, num.astype(np.float64) / np.maximum(den, 1e-12), 0.0)
+            )
+        return score
+
+    def _group_features(
+        self,
+        train_data: DataSet,
+        group: int | tuple[int, int],
+        variant_idxs: npt.NDArray,
+        sample_idxs: npt.NDArray | None = None,
+    ) -> npt.NDArray:
+        """Select (and optionally LD-clump) the feature set for `group` (estimator or `(estimator, fold)`)."""
         cache = getattr(self, "_group_feature_cache", None)
         if cache is not None and cache[0] == group:
             return cache[1]
         fs = self.cfg.preprocessing_config.feature_selection
         k = min(int(fs.k), len(variant_idxs)) if fs.method == "k_best" else len(variant_idxs)
-        corr_ser = self._precompute_marginal_stats(train_data)
-        score = corr_ser.reindex(variant_idxs).fillna(0.0).to_numpy()
+        mode = getattr(self.cfg, "fold_select_controls", "fit")
+        if mode == "all" or sample_idxs is None:
+            corr_ser = self._precompute_marginal_stats(train_data)
+            score = corr_ser.reindex(variant_idxs).fillna(0.0).to_numpy()
+        else:
+            score = self._score_variants_on_rows(train_data, sample_idxs, variant_idxs)
         order = np.argsort(-score, kind="stable")
         clump_r2 = getattr(self.cfg, "clump_r2", None)
         if clump_r2:
@@ -643,12 +699,18 @@ class GenoEstimator:
                         else chunks[fold]
                     )
 
+                select_mode = getattr(self.cfg, "fold_select_controls", "fit")
                 shared_feat = getattr(self.cfg, "fold_shared_features", True) and (
                     self.cfg.preprocessing_config.feature_selection.method == "k_best"
                     or bool(getattr(self.cfg, "clump_r2", None))
                 )
-                if shared_feat:
-                    variant_idxs = self._group_features(train_data, group, np.asarray(variant_idxs))
+                if shared_feat and select_mode != "fit":
+                    variant_idxs = self._group_features(
+                        train_data,
+                        group,
+                        np.asarray(variant_idxs),
+                        sample_idxs=(np.asarray(sample_idxs) if select_mode == "batch" else None),
+                    )
 
                 ss = (
                     train_data.cfg.sample_sampling
@@ -699,12 +761,23 @@ class GenoEstimator:
                         np.asarray(sample_idxs)[_fold_rows(len(sample_idxs))]
                     ).astype(np.uint32)
 
+                if shared_feat and select_mode == "fit":
+                    # Select strictly on this fold fit's own training rows (no held-out fold leakage).
+                    variant_idxs = self._group_features(
+                        train_data,
+                        (group, fold),
+                        np.asarray(variant_idxs),
+                        sample_idxs=np.asarray(sample_idxs),
+                    )
+
                 if getattr(self.cfg, "fold_shared_partition", True):
                     self._trained_sample_idxs = np.union1d(
                         getattr(self, "_trained_sample_idxs", np.array([], dtype=np.uint32)),
                         np.asarray(sample_idxs),
                     )
             else:
+                select_mode = getattr(self.cfg, "fold_select_controls", "fit")
+                shared_feat = False
                 sample_idxs, variant_idxs = train_data.sample_batch_idxs(
                     batch_idx=model_idx, seed=batch_seed
                 )
@@ -712,7 +785,10 @@ class GenoEstimator:
                     self.cfg.preprocessing_config.feature_selection.method in ("none", "k_best")
                 ):
                     variant_idxs = self._group_features(
-                        train_data, model_idx, np.asarray(variant_idxs)
+                        train_data,
+                        model_idx,
+                        np.asarray(variant_idxs),
+                        sample_idxs=(np.asarray(sample_idxs) if select_mode != "all" else None),
                     )
 
             train_batch = train_data[sample_idxs, variant_idxs]
@@ -730,7 +806,7 @@ class GenoEstimator:
                     test_data and test_data[:, variant_idxs],
                 )
 
-            if n_folds > 1 and shared_feat:
+            if n_folds > 1 and shared_feat and select_mode != "fit":
                 cache = getattr(self, "_fold_group_cache", None)
                 if cache is None or cache[0] != group:
                     self._fold_group_cache = None
@@ -1207,11 +1283,14 @@ class GenoEstimator:
             agg_sample_weight = None
 
         n_folds = int(getattr(self.cfg, "sample_folds", 0) or 0)
+        select_mode = getattr(self.cfg, "fold_select_controls", "fit")
         needs_marginal = (
-            (n_folds > 1 and getattr(self.cfg, "fold_shared_features", True))
-            or bool(getattr(self.cfg, "clump_r2", None))
-            or (self.cfg.compute_interactions and self.train_cfg.compute_shap)
-        )
+            select_mode == "all"
+            and (
+                (n_folds > 1 and getattr(self.cfg, "fold_shared_features", True))
+                or bool(getattr(self.cfg, "clump_r2", None))
+            )
+        ) or (self.cfg.compute_interactions and self.train_cfg.compute_shap)
         if needs_marginal:
             self._precompute_marginal_stats(train_data)
 

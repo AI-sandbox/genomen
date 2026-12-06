@@ -4,6 +4,8 @@ from bed_reader import to_bed
 
 from genomen.data.data_set.ld_r2 import LDTable, compute_table
 from genomen.model.geno.vid import (
+    EST_RHO_PRIOR,
+    FOLD_RHO_PRIOR,
     adjust_chi2,
     adjust_chi2_poly,
     chi2_from_neglogp,
@@ -32,8 +34,8 @@ def _build_synthetic_ld_table(tmp_path):
     # Create moderate LD pair (2, 3) on chr1 with r^2 ~ 0.25 (between 0.1 and 0.5: clumps at 0.1, NOT pooled at 0.5!)
     G[:, 3] = np.where(rng.random(n_ind) < 0.55, G[:, 2], rng.binomial(2, 0.35, size=n_ind))
 
-    # Create cis weak-LD pair (8, 9) on chr3 that are 400 kb apart (> 250 kb!) with r^2 ~ 0.08 (> cis_r2=0.01)
-    G[:, 9] = np.where(rng.random(n_ind) < 0.35, G[:, 8], rng.binomial(2, 0.35, size=n_ind))
+    # Create cis LD pair (8, 9) on chr3 that are 400 kb apart (> 250 kb!) with r^2 ~ 0.25 (> cis_r2=0.1)
+    G[:, 9] = np.where(rng.random(n_ind) < 0.55, G[:, 8], rng.binomial(2, 0.35, size=n_ind))
 
     chrs = ["1", "1", "1", "1", "2", "2", "2", "2", "3", "3", "4", "4"]
     pos = [
@@ -46,7 +48,7 @@ def _build_synthetic_ld_table(tmp_path):
         900_000,
         1_500_000,
         100_000,
-        500_000,  # 400 kb apart on chr3! Physical distance > 250 kb, but r^2 > 0.01 -> must route to cis!
+        500_000,  # 400 kb apart on chr3! Physical distance > 250 kb, but r^2 > 0.1 -> must route to cis!
         100_000,
         900_000,
     ]
@@ -137,9 +139,10 @@ def test_adjust_chi2_poly_removes_cubic_hub_inflation():
     assert np.percentile(np.abs(out.loc[1:, "z"]), 99) < 3.5
 
 
-def test_fold_combine_strube_correlation_and_missing_folds():
+def test_fold_combine_strube_correlation_and_min_fold_filter():
+    """Verify exact-pooled rho estimation, default min_fold_support=2 filter, and Strube math."""
     rng = np.random.default_rng(17)
-    n_pairs = 250
+    n_pairs = 250  # 250 pairs x C(4, 2) = 1500 exact tuples >= 500 -> exact_pooled
     K = 4
     ann = pd.DataFrame(
         {
@@ -159,10 +162,10 @@ def test_fold_combine_strube_correlation_and_missing_folds():
     for k in range(K):
         z_lat = np.sqrt(0.6) * shared + np.sqrt(0.4) * rng.normal(size=n_pairs)
         if k == 0:
-            z_lat[0] = 10.0  # present only in fold 0!
+            z_lat[0] = 10.0  # present ONLY in fold 0 -> must be discarded under min_fold_support=2!
         for idx, (vi, vj) in enumerate(all_pairs):
             if idx == 0 and k > 0:
-                continue  # absent in folds 1, 2, 3 -> must contribute 0 in Strube numerator!
+                continue
             rows.append(
                 {
                     "variant_i": vi,
@@ -172,29 +175,107 @@ def test_fold_combine_strube_correlation_and_missing_folds():
                 }
             )
     member_inter = pd.DataFrame(rows)
-    fold_tbl, rho_fold = fold_combine_strube(member_inter, ann, n_folds=K, n_names=1, chi2=chi2)
+
+    # Default min_fold_support=2 discards single-fold pair all_pairs[0]
+    fold_tbl, rho_fold, info = fold_combine_strube(
+        member_inter, ann, n_folds=K, n_names=1, chi2=chi2, return_info=True
+    )
+    assert info["rho_method_used"] == "exact_pooled"
     assert 0 in rho_fold
     assert 0.40 < rho_fold[0] < 0.78
-    row0 = fold_tbl[
+    hit0 = fold_tbl[
         (fold_tbl["variant_i"] == all_pairs[0][0]) & (fold_tbl["variant_j"] == all_pairs[0][1])
+    ]
+    assert len(hit0) == 0
+    assert (fold_tbl["n_folds"] >= 2).all()
+
+    # With min_fold_support=1, single-fold pair is retained with Strube denominator over K folds
+    fold_tbl_all, rho_fold_all = fold_combine_strube(
+        member_inter, ann, n_folds=K, n_names=1, chi2=chi2, min_fold_support=1
+    )
+    row0 = fold_tbl_all[
+        (fold_tbl_all["variant_i"] == all_pairs[0][0])
+        & (fold_tbl_all["variant_j"] == all_pairs[0][1])
     ].iloc[0]
-    assert row0["n_folds"] == 1
-    expected_z = row0["zx_0"] / np.sqrt(K + K * (K - 1) * rho_fold[0])
+    assert int(row0["n_folds"]) == 1
+    expected_z = row0["z_anchor"] / np.sqrt(K + K * (K - 1) * rho_fold_all[0])
     assert np.isclose(row0["z"], expected_z, atol=1e-8)
 
 
+def test_fold_combine_strube_ld_proxy_matching_and_panel_eligibility(tmp_path):
+    """Verify per-fold LD-proxy matching, panel-eligible fold denominator, and prior fallback."""
+    ld_tbl, ann = _build_synthetic_ld_table(tmp_path)
+    chi2 = chi2_from_neglogp(ann["neglogp"])
+
+    # Estimator 0 has 4 folds (n_folds=4, n_names=1):
+    # - Fold 0: panel [0, 4, 6, 7, 10, 11], strong signal on (0, 4), noise on (6, 10)
+    # - Fold 1: panel [1, 5, 6, 7, 10, 11], strong signal on LD proxy (1, 5) (r^2(0,1)>0.5, r^2(4,5)>0.5!)
+    # - Fold 2: panel [0, 5, 6, 7, 10, 11], SILENT on (0, 5) -> eligible fold #3!
+    # - Fold 3: panel [2, 3, 6, 7, 10, 11], NO LD proxy for 0 or 4 -> NOT eligible!
+    fold_panels = {
+        0: [0, 4, 6, 7, 10, 11],
+        1: [1, 5, 6, 7, 10, 11],
+        2: [0, 5, 6, 7, 10, 11],
+        3: [2, 3, 6, 7, 10, 11],
+    }
+    mv_rows = [{"estimator_idx": f, "variant_idx": v} for f, vs in fold_panels.items() for v in vs]
+    member_variants = pd.DataFrame(mv_rows)
+
+    bg_pairs = [(6, 7), (6, 10), (6, 11), (7, 10), (7, 11), (10, 11)]
+    rows = []
+    for f in range(4):
+        for vi, vj in bg_pairs:
+            # Make (6, 10) appear ONLY in fold 0 so it should be dropped by min_fold_support=2
+            if (vi, vj) == (6, 10) and f > 0:
+                continue
+            rows.append(
+                {
+                    "variant_i": vi,
+                    "variant_j": vj,
+                    "interact_values_rms": 0.01 + 0.0005 * (vi + vj) + 0.0002 * f,
+                    "estimator_idx": f,
+                }
+            )
+    # Strong interacting locus pair: (0, 4) in fold 0 and LD proxy (1, 5) in fold 1
+    rows.append({"variant_i": 0, "variant_j": 4, "interact_values_rms": 1.0, "estimator_idx": 0})
+    rows.append({"variant_i": 1, "variant_j": 5, "interact_values_rms": 0.9, "estimator_idx": 1})
+    member_inter = pd.DataFrame(rows)
+
+    fold_tbl, rho_fold, info = fold_combine_strube(
+        member_inter,
+        ann,
+        n_folds=4,
+        n_names=1,
+        chi2=chi2,
+        ld_tbl=ld_tbl,
+        member_variants=member_variants,
+        ld_r2_tag=0.5,
+        min_fold_support=2,
+        return_info=True,
+    )
+    # Too few pairs -> unified rho must fall back to FOLD_RHO_PRIOR (0.6), never 0.0!
+    assert info["rho_method_used"] == "prior"
+    assert np.isclose(rho_fold[0], FOLD_RHO_PRIOR)
+
+    # Single-fold pair (6, 10) must be filtered out
+    assert len(fold_tbl[(fold_tbl["variant_i"] == 6) & (fold_tbl["variant_j"] == 10)]) == 0
+
+    # (0, 4) and (1, 5) must pool into one group with n_folds=2 and n_eligible_folds=3 (folds 0, 1, 2; not fold 3!)
+    hit = fold_tbl[
+        ((fold_tbl["variant_i"] == 0) & (fold_tbl["variant_j"] == 4))
+        | ((fold_tbl["variant_i"] == 1) & (fold_tbl["variant_j"] == 5))
+    ]
+    assert len(hit) == 1
+    assert int(hit.iloc[0]["n_folds"]) == 2
+    assert int(hit.iloc[0]["n_eligible_folds"]) == 3
+
+
 def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
-    """Verify cross-estimator Strube pools ONLY over estimators whose panel had LD variants for the pair."""
+    """Verify cross-estimator Strube pools over eligible estimators, uses EST_RHO_PRIOR, and routes cis_r2=0.1."""
     ld_tbl, ann = _build_synthetic_ld_table(tmp_path)
 
     # 6 logical estimators (n_folds=1, n_names=1):
     # Anchor pair is (0, 4). Note r^2(0, 1) > 0.5 and r^2(4, 5) > 0.5!
-    # - Est 0: panel has [0, 4, 6, 10], reports (0, 4) with z = 5.0
-    # - Est 1: panel has [1, 5, 7, 11] (LD proxies 1~0, 5~4!), reports (1, 5) with z = 4.0
-    # - Est 2: panel has [0, 5, 6, 11] (LD proxies 0~0, 5~4!), SILENT on (0, 5) -> eligible (+1 to E_ij, 0 to zsum)!
-    # - Est 3: panel has [1, 4, 7, 10] (LD proxies 1~0, 4~4!), SILENT on (1, 4) -> eligible (+1 to E_ij, 0 to zsum)!
-    # - Est 4: panel has [0, 6, 7, 10] (has 0, NO LD proxy for 4!) -> NOT eligible!
-    # - Est 5: panel has [2, 6, 7, 11] (NO LD proxy for 0 or 4!) -> NOT eligible!
     panels = {
         0: [0, 4, 6, 10, 8, 9],
         1: [1, 5, 7, 11],
@@ -210,12 +291,12 @@ def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
         [
             {"est": 0, "variant_i": 0, "variant_j": 4, "z": 5.0, "n_folds": 1, "n_exact": 1},
             {"est": 1, "variant_i": 1, "variant_j": 5, "z": 4.0, "n_folds": 1, "n_exact": 1},
-            # Also include cis LD pair (8, 9) on chr3 (400 kb apart, r^2 > 0.01) to test cis_r2 routing!
+            # cis LD pair (8, 9) on chr3 (400 kb apart, r^2 > 0.1) to test cis_r2=0.1 routing
             {"est": 0, "variant_i": 8, "variant_j": 9, "z": 6.0, "n_folds": 1, "n_exact": 1},
         ]
     )
 
-    pooled, rho_est, _ = pool_estimators_ld(
+    pooled, rho_est, info = pool_estimators_ld(
         fold_tbl,
         member_variants,
         ld_tbl,
@@ -224,6 +305,8 @@ def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
         n_names=1,
         ld_r2_tag=0.5,
     )
+    assert info["rho_method_used"] == "prior"
+    assert np.isclose(rho_est, EST_RHO_PRIOR)
     # (0, 4) and (1, 5) must pool into anchor (0, 4) with n_est=2, n_eligible=4 (Ests 0, 1, 2, 3)!
     assert len(pooled) == 2
     hit04 = pooled[(pooled["variant_i"] == 0) & (pooled["variant_j"] == 4)].iloc[0]
@@ -234,8 +317,6 @@ def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
     assert np.isclose(hit04["z"], 9.0 / expected_denom)
 
     # Also test cis single-SNP collision guard:
-    # Variants 0 and 1 have r^2(0, 1) > 0.5. In Est 4, panel has ONLY variant 0 (no variant 1!).
-    # Both P_4(0) = {0} and P_4(1) = {0} are non-empty, yet Est 4 has only ONE variant in that locus so it CANNOT form a pair!
     fold_cis_collision = pd.DataFrame(
         [{"est": 0, "variant_i": 0, "variant_j": 1, "z": 3.0, "n_folds": 1, "n_exact": 1}]
     )
@@ -252,9 +333,25 @@ def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
     )
     assert int(pooled_col.iloc[0]["n_eligible"]) == 1
 
-    # Verify cis_r2 > 0.01 routes (8, 9) (400 kb apart > 250 kb, but r^2 > 0.01) to "cis" track!
+    # Verify cis_r2=0.1 default routes (8, 9) (400 kb apart > 250 kb, r^2 > 0.1) to "cis" track
     pair_r2_89 = float(ld_tbl.r2(np.array([8]), np.array([9]))[0])
-    assert pair_r2_89 > 0.01
+    assert pair_r2_89 > 0.1
+    mi_e2e = pd.DataFrame(
+        [
+            {"estimator_idx": 0, "variant_i": 0, "variant_j": 4, "interact_values_rms": 0.05},
+            {"estimator_idx": 0, "variant_i": 8, "variant_j": 9, "interact_values_rms": 0.90},
+            {"estimator_idx": 0, "variant_i": 6, "variant_j": 10, "interact_values_rms": 0.04},
+        ]
+    )
+    res_e2e = select_interactions_from_tables(
+        mi_e2e, member_variants, ann, ld_tbl, n_folds=1, n_names=1
+    )
+    assert res_e2e["summary"]["fdr"] == 0.05
+    assert res_e2e["summary"]["cis_r2"] == 0.1
+    row89 = res_e2e["pairs_all"][
+        (res_e2e["pairs_all"]["variant_i"] == 8) & (res_e2e["pairs_all"]["variant_j"] == 9)
+    ].iloc[0]
+    assert row89["track"] == "cis"
 
     # Verify clump_pairs_ld collapses (2, 10) and (3, 10) when r^2(2, 3) >= 0.1
     cand = pd.DataFrame(
@@ -271,3 +368,56 @@ def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
     clumped = clump_pairs_ld(cand, ld_tbl, clump_r2=0.1, clump_kb=0.0)
     assert len(clumped) == 1
     assert int(clumped.iloc[0]["n_support"]) == 2
+
+
+def test_pool_estimators_ld_requires_min_two_eligible_folds(tmp_path):
+    """Under min_fold_support=2 and n_folds=3, an estimator is eligible iff >= 2 of its folds cover (i, j)."""
+    ld_tbl, ann = _build_synthetic_ld_table(tmp_path)
+
+    # 4 estimators x 3 folds (n_folds=3, n_names=1):
+    # - Est 0: all 3 folds cover (0, 4) -> eligible (+1) and reports (0, 4)
+    # - Est 1: 2 folds cover (1, 5) -> eligible (+1) and reports (1, 5)
+    # - Est 2: 2 folds cover (0, 5) -> silent, still eligible (+1)
+    # - Est 3: ONLY 1 fold covers (0, 4) -> NOT eligible under min_fold_support=2!
+    est_fold_panels = {
+        (0, 0): [0, 4, 6],
+        (0, 1): [0, 4, 6],
+        (0, 2): [0, 4, 6],
+        (1, 0): [1, 5, 7],
+        (1, 1): [1, 5, 7],
+        (1, 2): [2, 6, 7],
+        (2, 0): [0, 5, 6],
+        (2, 1): [1, 4, 6],
+        (2, 2): [2, 6, 7],
+        (3, 0): [0, 4, 6],  # only 1 eligible fold!
+        (3, 1): [0, 6, 7],
+        (3, 2): [2, 6, 7],
+    }
+    mv_rows = [
+        {"estimator_idx": e * 3 + f, "variant_idx": v}
+        for (e, f), vs in est_fold_panels.items()
+        for v in vs
+    ]
+    member_variants = pd.DataFrame(mv_rows)
+
+    fold_tbl = pd.DataFrame(
+        [
+            {"est": 0, "variant_i": 0, "variant_j": 4, "z": 5.0, "n_folds": 3, "n_exact": 3},
+            {"est": 1, "variant_i": 1, "variant_j": 5, "z": 4.0, "n_folds": 2, "n_exact": 2},
+        ]
+    )
+    pooled, rho_est, info = pool_estimators_ld(
+        fold_tbl,
+        member_variants,
+        ld_tbl,
+        ann,
+        n_folds=3,
+        n_names=1,
+        ld_r2_tag=0.5,
+        min_fold_support=2,
+    )
+    assert len(pooled) == 1
+    assert info["min_eligible_folds"] == 2
+    assert int(pooled.iloc[0]["n_est"]) == 2
+    assert int(pooled.iloc[0]["n_eligible"]) == 3  # Ests 0, 1, 2 only (Est 3 excluded!)
+    assert np.isclose(pooled.iloc[0]["z"], 9.0 / np.sqrt(3.0 + 3.0 * 2.0 * rho_est))
