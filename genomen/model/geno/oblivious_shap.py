@@ -5,8 +5,9 @@ individual enters the tree only through its d split bits: Tree SHAP's path-depen
 ``v(S) = E_path[f(x) | x_S]`` -- and with it the Shapley interaction matrix of the tree -- takes at
 most ``2^d`` distinct values over all individuals. ``ObliviousShap`` computes ``v(S)`` once per tree
 for every bit pattern and subset ``S`` in ``O(d * 2^d * 2^u)`` operations, maps it linearly to the
-``(2^d, u, u)`` interaction table, and explains individuals by looking up their pattern per tree and
-accumulating over co-occurring pairs without materializing ``(p, p)`` matrices.
+``(2^d, u, u)`` interaction table, and explains individuals via compact ``uint8`` tree-leaf codes,
+64-bin leaf histograms, bitpacked carrier masks, and an inverted pair-CSR index without
+materializing dense ``(n, P)`` interaction matrices.
 """
 
 from __future__ import annotations
@@ -18,6 +19,77 @@ from typing import Any, Dict
 import numba
 import numpy as np
 import numpy.typing as npt
+
+_DEBRUIJN64 = np.uint64(0x03F79D71B4CB0A89)
+_DEBRUIJN_LUT = np.array(
+    [
+        0,
+        1,
+        48,
+        2,
+        57,
+        49,
+        28,
+        3,
+        61,
+        58,
+        50,
+        42,
+        38,
+        29,
+        17,
+        4,
+        62,
+        55,
+        59,
+        36,
+        53,
+        51,
+        43,
+        22,
+        45,
+        39,
+        33,
+        30,
+        24,
+        18,
+        12,
+        5,
+        63,
+        47,
+        56,
+        27,
+        60,
+        41,
+        37,
+        16,
+        54,
+        35,
+        52,
+        21,
+        44,
+        32,
+        23,
+        11,
+        46,
+        26,
+        40,
+        15,
+        34,
+        20,
+        31,
+        10,
+        25,
+        14,
+        19,
+        9,
+        13,
+        8,
+        7,
+        6,
+    ],
+    dtype=np.int64,
+)
 
 
 @lru_cache(maxsize=None)
@@ -167,6 +239,52 @@ class ObliviousShap:
         self.is_diag = self.pair_i == self.pair_j
         self.dst = np.where(keys >= 0, np.searchsorted(allk, np.where(keys >= 0, keys, 0)), -1)
         self._keys = allk
+        self._csr_cache: tuple | None = None
+
+    def _get_csr(self) -> tuple:
+        """Lazily build and cache per-tree collapsed tables and inverted pair -> (tree, entry) CSR."""
+        if self._csr_cache is not None:
+            return self._csr_cache
+        T, n_pat, n_ent = self.tab.shape
+        P = self.n_pairs
+        tree_main = np.zeros((T, n_pat), dtype=np.float64)
+        tree_inter = np.zeros((T, n_pat), dtype=np.float64)
+
+        valid_t, valid_e = np.nonzero(self.dst >= 0)
+        valid_p = self.dst[valid_t, valid_e]
+        if len(valid_p):
+            is_dg = self.is_diag[valid_p]
+            np.add.at(tree_main, valid_t[is_dg], self.tab[valid_t[is_dg], :, valid_e[is_dg]])
+            np.add.at(
+                tree_inter, valid_t[~is_dg], 2.0 * self.tab[valid_t[~is_dg], :, valid_e[~is_dg]]
+            )
+            order = np.argsort(valid_p, kind="mergesort")
+            p_sorted = valid_p[order]
+            t_sorted = valid_t[order].astype(np.int64)
+            e_sorted = valid_e[order].astype(np.int64)
+            counts = np.bincount(p_sorted, minlength=P)
+        else:
+            t_sorted = np.empty(0, dtype=np.int64)
+            e_sorted = np.empty(0, dtype=np.int64)
+            counts = np.zeros(P, dtype=np.int64)
+
+        indptr = np.empty(P + 1, dtype=np.int64)
+        indptr[0] = 0
+        np.cumsum(counts, out=indptr[1:])
+        tab_flat = np.ascontiguousarray(self.tab.transpose(0, 2, 1).reshape(T * n_ent, n_pat))
+        flat_ents = (t_sorted * n_ent + e_sorted).astype(np.int64)
+        self._csr_cache = (
+            tree_main,
+            tree_inter,
+            tab_flat,
+            indptr,
+            t_sorted,
+            flat_ents,
+            valid_t.astype(np.int64),
+            valid_e.astype(np.int64),
+            valid_p.astype(np.int64),
+        )
+        return self._csr_cache
 
     def pair_values(self, X: npt.NDArray, out: npt.NDArray | None = None) -> npt.NDArray:
         X = np.ascontiguousarray(X)
@@ -187,14 +305,16 @@ def _value_dp(leaf_vals, WL, WR, local, d, n_sub):
         for k in range(d - 1, -1, -1):
             half = 1 << (d - k - 1)
             bit = local[g, k]
+            step = 1 << bit
+            stride = step << 1
             for p in range(1 << k):
                 wl = WL[g, k, p]
                 wr = WR[g, k, p]
                 for sp in range(half):
                     i0 = p * 2 * half + sp
                     i1 = i0 + half
-                    for S in range(n_sub):
-                        if not (S >> bit) & 1:
+                    for s0 in range(0, n_sub, stride):
+                        for S in range(s0, s0 + step):
                             a = wl * V[i0, S] + wr * V[i1, S]
                             V[i0, S] = a
                             V[i1, S] = a
@@ -222,46 +342,289 @@ def _scatter(X, feat, th, tab, dst, out):
 
 
 @numba.njit(parallel=True, cache=True)
-def _reduce_pairs(Z, car, pi, pj, s_sum, s_abs, s_sq, s_abs_c, n_c):
-    n, P = Z.shape
-    B = 512
-    for b in numba.prange((P + B - 1) // B):
-        lo = b * B
-        hi = min(P, lo + B)
+def _compute_codes_hist_and_rows(
+    X,
+    feat,
+    th,
+    tree_main,
+    tree_inter,
+    tree_extra,
+    codes_T,
+    leaf_cnt,
+    main_out,
+    inter_out,
+    extra_out,
+):
+    """Compute uint8 codes_T[t, r], leaf histograms leaf_cnt[t, c], and collapsed row totals."""
+    n = X.shape[0]
+    T, d = feat.shape
+    n_pat = 1 << d
+    n_extra = tree_extra.shape[2]
+
+    for t in numba.prange(T):
+        row_c = codes_T[t]
+        cnt = leaf_cnt[t]
+        for c in range(n_pat):
+            cnt[c] = 0
         for r in range(n):
-            zr = Z[r]
-            cr = car[r]
-            for j in range(lo, hi):
-                z = zr[j]
-                a = abs(z)
-                s_sum[j] += z
-                s_abs[j] += a
-                s_sq[j] += z * z
-                if cr[pi[j]] and cr[pj[j]]:
-                    s_abs_c[j] += a
-                    n_c[j] += 1
+            code = 0
+            for k in range(d):
+                if X[r, feat[t, k]] > th[t, k]:
+                    code |= 1 << k
+            row_c[r] = code
+            cnt[code] += 1
+
+    B = 256
+    n_blocks = (n + B - 1) // B
+    for b in numba.prange(n_blocks):
+        r0 = b * B
+        r1 = min(n, r0 + B)
+        for r in range(r0, r1):
+            main_out[r] = 0.0
+            inter_out[r] = 0.0
+            for k in range(n_extra):
+                extra_out[r, k] = 0.0
+        for t in range(T):
+            row_c = codes_T[t]
+            tm = tree_main[t]
+            ti = tree_inter[t]
+            if n_extra == 0:
+                for r in range(r0, r1):
+                    c = row_c[r]
+                    main_out[r] += tm[c]
+                    inter_out[r] += ti[c]
+            else:
+                te = tree_extra[t]
+                for r in range(r0, r1):
+                    c = row_c[r]
+                    main_out[r] += tm[c]
+                    inter_out[r] += ti[c]
+                    for k in range(n_extra):
+                        extra_out[r, k] += te[c, k]
 
 
 @numba.njit(parallel=True, cache=True)
-def _reduce_rows(Z, is_diag, labels, n_lab, main, inter, lab_sums):
-    n, P = Z.shape
-    L = labels.shape[0]
-    for r in numba.prange(n):
-        m = 0.0
-        o = 0.0
-        acc = np.zeros(n_lab + 1)
-        for j in range(P):
-            z = Z[r, j]
-            if is_diag[j]:
-                m += z
+def _carrier_split_bounds(X, Xmin):
+    """Compute exact per-feature max(x <= Xmin) and min(x > Xmin) for exact carrier-bit detection."""
+    n, u = X.shape
+    lo = np.empty(u, dtype=np.float64)
+    hi = np.empty(u, dtype=np.float64)
+    for f in numba.prange(u):
+        thr = Xmin[f]
+        l_val = -np.inf
+        h_val = np.inf
+        for r in range(n):
+            v = float(X[r, f])
+            if v <= thr:
+                if v > l_val:
+                    l_val = v
             else:
-                o += z
-                for l_idx in range(L):
-                    acc[labels[l_idx, j]] += z
-        main[r] = m
-        inter[r] = 2.0 * o
-        for k in range(1, n_lab + 1):
-            lab_sums[r, k - 1] = 2.0 * acc[k]
+                if v < h_val:
+                    h_val = v
+        lo[f] = l_val
+        hi[f] = h_val
+    return lo, hi
+
+
+@numba.njit(parallel=True, cache=True)
+def _build_singleton_carrier_masks(feat, th, pair_indptr, pair_trees, pi, pj, feat_lo, feat_hi):
+    """For singleton pairs whose tree splits match `(X > Xmin)` exactly, return bitmask in `code`."""
+    P = len(pi)
+    d = feat.shape[1]
+    cmask = np.full(P, -1, dtype=np.int32)
+    for p in numba.prange(P):
+        start = pair_indptr[p]
+        if pair_indptr[p + 1] - start != 1:
+            continue
+        t = pair_trees[start]
+        fi = pi[p]
+        fj = pj[p]
+        ki = -1
+        kj = -1
+        for k in range(d):
+            fk = feat[t, k]
+            tk = th[t, k]
+            if fk == fi and ki < 0 and feat_lo[fi] <= tk and tk < feat_hi[fi]:
+                ki = k
+            if fk == fj and kj < 0 and feat_lo[fj] <= tk and tk < feat_hi[fj]:
+                kj = k
+        if ki >= 0 and kj >= 0:
+            cmask[p] = (1 << ki) | (1 << kj)
+    return cmask
+
+
+@numba.njit(parallel=True, cache=True)
+def _pack_carriers_u64(X, Xmin, out_bits):
+    """Bitpack `(X > Xmin)` transposed into `(u, n_words)` uint64."""
+    n, u = X.shape
+    n_words = out_bits.shape[1]
+    for f in numba.prange(u):
+        thr = Xmin[f]
+        row = out_bits[f]
+        for w in range(n_words):
+            r0 = w * 64
+            r1 = min(n, r0 + 64)
+            word = np.uint64(0)
+            for r in range(r0, r1):
+                if X[r, f] > thr:
+                    word |= np.uint64(1) << np.uint64(r - r0)
+            row[w] = word
+
+
+@numba.njit(parallel=True, cache=True)
+def _reduce_pairs_csr(
+    codes_T,
+    leaf_cnt,
+    car_bits,
+    tab_flat,
+    pair_indptr,
+    pair_trees,
+    pair_ents,
+    cmask,
+    pi,
+    pj,
+    debruijn_lut,
+    s_sum,
+    s_abs,
+    s_sq,
+    s_abs_c,
+    n_c,
+):
+    """Exact pair stats via 2^d leaf histograms (singletons) + L1-hot CSR (multi-tree pairs)."""
+    P = len(pi)
+    m = codes_T.shape[1]
+    n_pat = tab_flat.shape[1]
+    n_words = car_bits.shape[1]
+    db64 = np.uint64(0x03F79D71B4CB0A89)
+    shift58 = np.uint64(58)
+
+    for p in numba.prange(P):
+        start = pair_indptr[p]
+        end = pair_indptr[p + 1]
+        if end == start:
+            continue
+
+        if end - start == 1:
+            t = pair_trees[start]
+            lut = tab_flat[pair_ents[start]]
+            cnt = leaf_cnt[t]
+            cm = cmask[p]
+            lsum = 0.0
+            labs = 0.0
+            lsq = 0.0
+            if cm >= 0:
+                labsc = 0.0
+                lnc = 0
+                for c in range(n_pat):
+                    k = cnt[c]
+                    if k:
+                        z = lut[c]
+                        a = abs(z)
+                        lsum += k * z
+                        labs += k * a
+                        lsq += k * z * z
+                        if (c & cm) == cm:
+                            labsc += k * a
+                            lnc += k
+                s_sum[p] += lsum
+                s_abs[p] += labs
+                s_sq[p] += lsq
+                s_abs_c[p] += labsc
+                n_c[p] += lnc
+            else:
+                for c in range(n_pat):
+                    k = cnt[c]
+                    if k:
+                        z = lut[c]
+                        a = abs(z)
+                        lsum += k * z
+                        labs += k * a
+                        lsq += k * z * z
+                s_sum[p] += lsum
+                s_abs[p] += labs
+                s_sq[p] += lsq
+
+                bi = car_bits[pi[p]]
+                bj = car_bits[pj[p]]
+                ct = codes_T[t]
+                labsc = 0.0
+                lnc = 0
+                for w in range(n_words):
+                    jw = bi[w] & bj[w]
+                    if jw == np.uint64(0):
+                        continue
+                    base = w * 64
+                    while jw != np.uint64(0):
+                        lsb = jw & (~jw + np.uint64(1))
+                        tz = debruijn_lut[(lsb * db64) >> shift58]
+                        labsc += abs(lut[ct[base + tz]])
+                        lnc += 1
+                        jw ^= lsb
+                s_abs_c[p] += labsc
+                n_c[p] += lnc
+        else:
+            zbuf = np.zeros(m, dtype=np.float64)
+            for idx in range(start, end):
+                t = pair_trees[idx]
+                lut = tab_flat[pair_ents[idx]]
+                ct = codes_T[t]
+                for r in range(m):
+                    zbuf[r] += lut[ct[r]]
+            lsum = 0.0
+            labs = 0.0
+            lsq = 0.0
+            for r in range(m):
+                z = zbuf[r]
+                lsum += z
+                labs += abs(z)
+                lsq += z * z
+            s_sum[p] += lsum
+            s_abs[p] += labs
+            s_sq[p] += lsq
+
+            bi = car_bits[pi[p]]
+            bj = car_bits[pj[p]]
+            labsc = 0.0
+            lnc = 0
+            for w in range(n_words):
+                jw = bi[w] & bj[w]
+                if jw == np.uint64(0):
+                    continue
+                base = w * 64
+                while jw != np.uint64(0):
+                    lsb = jw & (~jw + np.uint64(1))
+                    tz = debruijn_lut[(lsb * db64) >> shift58]
+                    labsc += abs(zbuf[base + tz])
+                    lnc += 1
+                    jw ^= lsb
+            s_abs_c[p] += labsc
+            n_c[p] += lnc
+
+
+@numba.njit(parallel=True, cache=True)
+def _extract_pair_columns_csr(
+    codes_T, tab_flat, pair_indptr, pair_trees, pair_ents, col_p, col_dst, pc_out
+):
+    """Extract exact per-individual `2 * Phi_ij` for requested `pair_columns` directly from CSR."""
+    n_req = len(col_p)
+    m = codes_T.shape[1]
+    for q in numba.prange(n_req):
+        p = col_p[q]
+        c_out = col_dst[q]
+        start = pair_indptr[p]
+        end = pair_indptr[p + 1]
+        if end - start == 1:
+            t = pair_trees[start]
+            lut = tab_flat[pair_ents[start]]
+            ct = codes_T[t]
+            for r in range(m):
+                pc_out[r, c_out] = np.float32(2.0 * lut[ct[r]])
+        else:
+            for r in range(m):
+                s = 0.0
+                for idx in range(start, end):
+                    s += tab_flat[pair_ents[idx], codes_T[pair_trees[idx], r]]
+                pc_out[r, c_out] = np.float32(2.0 * s)
 
 
 @numba.njit(parallel=True, cache=True)
@@ -326,6 +689,64 @@ def _lookup(ob: ObliviousShap, pairs: npt.NDArray) -> npt.NDArray:
     return np.where(hit, pos, -1)
 
 
+def _build_tree_extra(
+    ob: ObliviousShap,
+    valid_t: npt.NDArray,
+    valid_e: npt.NDArray,
+    valid_p: npt.NDArray,
+    bin_partitions: list | None,
+    pair_sets_use: Dict[str, npt.NDArray] | None,
+) -> tuple[npt.NDArray, list[str], list[str]]:
+    """Collapse per-pair bin labels and pair sets into `(T, 2^d, n_extra)` per-tree tables."""
+    T, n_pat, _ = ob.tab.shape
+    bin_names = [nm for names, _ in (bin_partitions or []) for nm in names]
+    set_names = list((pair_sets_use or {}).keys())
+    n_bins = len(bin_names)
+    n_sets = len(set_names)
+    n_extra = n_bins + n_sets
+    tree_extra = np.zeros((T, n_pat, n_extra), dtype=np.float64)
+    if n_extra == 0 or len(valid_p) == 0:
+        return tree_extra, bin_names, set_names
+
+    is_off = ~ob.is_diag[valid_p]
+    off_t = valid_t[is_off]
+    off_e = valid_e[is_off]
+    off_p = valid_p[is_off]
+
+    col_off = 0
+    for names, lab in bin_partitions or []:
+        lab_arr = np.asarray(lab, dtype=np.int64)
+        l_off = lab_arr[off_p]
+        pos = l_off > 0
+        if np.any(pos):
+            np.add.at(
+                tree_extra,
+                (off_t[pos], slice(None), col_off + l_off[pos] - 1),
+                2.0 * ob.tab[off_t[pos], :, off_e[pos]],
+            )
+        col_off += len(names)
+
+    P = ob.n_pairs
+    for s_idx, name in enumerate(set_names):
+        pairs = pair_sets_use[name]
+        if len(pairs) == 0:
+            continue
+        idx = _lookup(ob, pairs)
+        ok = idx[idx >= 0]
+        if len(ok) == 0:
+            continue
+        mult = np.bincount(ok, minlength=P)
+        m_valid = mult[valid_p]
+        hit = m_valid > 0
+        if np.any(hit):
+            np.add.at(
+                tree_extra,
+                (valid_t[hit], slice(None), n_bins + s_idx),
+                (2.0 * m_valid[hit])[:, None] * ob.tab[valid_t[hit], :, valid_e[hit]],
+            )
+    return tree_extra, bin_names, set_names
+
+
 def interaction_stats(
     ob: ObliviousShap,
     X_use: npt.NDArray,
@@ -335,50 +756,122 @@ def interaction_stats(
     pair_columns_use: npt.NDArray | None = None,
     bin_partitions: list | None = None,
 ) -> Dict[str, Any]:
-    n = X_use.shape[0]
+    X_arr = np.asarray(X_use)
+    n, u = X_arr.shape
+    T = ob.feat.shape[0]
+    n_pat = 1 << ob.depth
     P = ob.n_pairs
-    pi, pj, diag = ob.pair_i, ob.pair_j, ob.is_diag
-    s_sum = np.zeros(P)
-    s_abs = np.zeros(P)
-    s_sq = np.zeros(P)
-    s_abs_c = np.zeros(P)
+    pi, pj = ob.pair_i, ob.pair_j
+
+    (
+        tree_main,
+        tree_inter,
+        tab_flat,
+        indptr,
+        pair_trees,
+        pair_ents,
+        valid_t,
+        valid_e,
+        valid_p,
+    ) = ob._get_csr()
+
+    tree_extra, bin_names, set_names = _build_tree_extra(
+        ob, valid_t, valid_e, valid_p, bin_partitions, pair_sets_use
+    )
+    n_bins = len(bin_names)
+    n_extra = tree_extra.shape[2]
+
+    s_sum = np.zeros(P, dtype=np.float64)
+    s_abs = np.zeros(P, dtype=np.float64)
+    s_sq = np.zeros(P, dtype=np.float64)
+    s_abs_c = np.zeros(P, dtype=np.float64)
     n_c = np.zeros(P, dtype=np.int64)
-    main = np.empty(n)
-    inter = np.empty(n)
-    Xmin = np.asarray(X_use).min(axis=0) + 1e-6
-    sets = {
-        name: (_lookup(ob, pairs), np.zeros(n)) for name, pairs in (pair_sets_use or {}).items()
-    }
-    cols = None
-    if pair_columns_use is not None:
-        cols = (
-            _lookup(ob, pair_columns_use),
-            np.zeros((n, len(pair_columns_use)), dtype=np.float32),
+    main = np.empty(n, dtype=np.float64)
+    inter = np.empty(n, dtype=np.float64)
+    extra_out = np.zeros((n, max(n_extra, 1)), dtype=np.float64) if n_extra > 0 else None
+
+    Xmin = (
+        (X_arr.min(axis=0).astype(np.float64) + 1e-6)
+        if n > 0 and u > 0
+        else np.empty(u, dtype=np.float64)
+    )
+    if n > 0 and u > 0 and P > 0:
+        feat_lo, feat_hi = _carrier_split_bounds(np.ascontiguousarray(X_arr), Xmin)
+        cmask = _build_singleton_carrier_masks(
+            ob.feat, ob.th, indptr, pair_trees, pi, pj, feat_lo, feat_hi
         )
-    bin_names = [nm for names, _ in (bin_partitions or []) for nm in names]
-    labels = np.zeros((len(bin_partitions or []), P), dtype=np.int64)
-    off = 0
-    for l_idx, (names, lab) in enumerate(bin_partitions or []):
-        labels[l_idx] = np.where(lab > 0, lab + off, 0)
-        off += len(names)
-    lab_sums = np.zeros((n, max(off, 1)))
-    buf = None
+    else:
+        cmask = np.full(P, -1, dtype=np.int32)
+    need_car_bits = bool(P > 0 and (np.any(cmask < 0)))
+
+    pc_out = None
+    col_p = np.empty(0, dtype=np.int64)
+    col_dst = np.empty(0, dtype=np.int64)
+    if pair_columns_use is not None:
+        idx_cols = _lookup(ob, pair_columns_use)
+        pc_out = np.zeros((n, len(pair_columns_use)), dtype=np.float32)
+        ok_mask = idx_cols >= 0
+        if np.any(ok_mask):
+            col_p = np.ascontiguousarray(idx_cols[ok_mask], dtype=np.int64)
+            col_dst = np.ascontiguousarray(np.flatnonzero(ok_mask), dtype=np.int64)
+
+    codes_T = None
+    leaf_cnt = np.empty((T, n_pat), dtype=np.int64)
+    car_bits = None
+    dummy_extra_chunk = np.empty((0, 0), dtype=np.float64)
+
     for a in range(0, n, chunk_size):
         b = min(a + chunk_size, n)
-        Xc = np.ascontiguousarray(X_use[a:b])
-        if buf is None or buf.shape[0] != b - a:
-            buf = np.empty((b - a, P))
-        Z = ob.pair_values(Xc, out=buf)
-        car = Xc > Xmin
-        _reduce_pairs(Z, car, pi, pj, s_sum, s_abs, s_sq, s_abs_c, n_c)
-        _reduce_rows(Z, diag, labels, off, main[a:b], inter[a:b], lab_sums[a:b])
-        for _, (idx, eff) in sets.items():
-            ok = idx >= 0
-            eff[a:b] = 2.0 * Z[:, idx[ok]].sum(axis=1)
-        if cols is not None:
-            idx, pc = cols
-            ok = idx >= 0
-            pc[a:b, ok] = 2.0 * Z[:, idx[ok]]
+        m = b - a
+        n_words = (m + 63) // 64
+        Xc = np.ascontiguousarray(X_arr[a:b])
+        if codes_T is None or codes_T.shape[1] != m:
+            codes_T = np.empty((T, m), dtype=np.uint8)
+            car_bits = (
+                np.empty((u, n_words), dtype=np.uint64)
+                if need_car_bits
+                else np.empty((0, 0), dtype=np.uint64)
+            )
+        extra_slice = extra_out[a:b, :n_extra] if n_extra > 0 else dummy_extra_chunk
+        _compute_codes_hist_and_rows(
+            Xc,
+            ob.feat,
+            ob.th,
+            tree_main,
+            tree_inter,
+            tree_extra,
+            codes_T,
+            leaf_cnt,
+            main[a:b],
+            inter[a:b],
+            extra_slice,
+        )
+        if need_car_bits:
+            _pack_carriers_u64(Xc, Xmin, car_bits)
+        if P > 0:
+            _reduce_pairs_csr(
+                codes_T,
+                leaf_cnt,
+                car_bits,
+                tab_flat,
+                indptr,
+                pair_trees,
+                pair_ents,
+                cmask,
+                pi,
+                pj,
+                _DEBRUIJN_LUT,
+                s_sum,
+                s_abs,
+                s_sq,
+                s_abs_c,
+                n_c,
+            )
+        if len(col_p) > 0:
+            _extract_pair_columns_csr(
+                codes_T, tab_flat, indptr, pair_trees, pair_ents, col_p, col_dst, pc_out[a:b]
+            )
+
     return {
         "sum": s_sum,
         "abs": s_abs,
@@ -387,9 +880,12 @@ def interaction_stats(
         "n_carrier": n_c,
         "main": main,
         "inter": inter,
-        "sets": {k: v[1] for k, v in sets.items()},
-        "pair_contrib": None if cols is None else cols[1],
-        "bins": {name: lab_sums[:, k] for k, name in enumerate(bin_names)},
+        "sets": {
+            name: (extra_out[:, n_bins + idx].copy() if n_extra > 0 else np.zeros(n))
+            for idx, name in enumerate(set_names)
+        },
+        "pair_contrib": pc_out,
+        "bins": {name: extra_out[:, k].copy() for k, name in enumerate(bin_names)},
     }
 
 
@@ -494,25 +990,179 @@ def interaction_worker_oblivious(
     return out
 
 
-_GPU_SCATTER = r"""
-extern "C" __global__ void scatter(const float* X, const long long n, const long long u,
-                                   const long long* feat, const double* th, const double* tab, const long long* dst,
-                                   const long long n_trees, const int d, const long long n_ent, const long long P,
-                                   double* out) {
-    long long r = blockIdx.x;
-    long long t = (long long)blockIdx.y * blockDim.x + threadIdx.x;
-    if (r >= n || t >= n_trees) return;
-    int code = 0;
-    for (int k = 0; k < d; ++k) {
-        if ((double)X[r * u + feat[t * d + k]] > th[t * d + k]) code |= 1 << k;
+_GPU_KERNELS = r"""
+extern "C" __global__ void compute_codes_and_hist(
+    const float* X, const long long m, const long long u,
+    const long long* feat, const double* th,
+    const long long T, const int d, const int n_pat,
+    unsigned char* codes_T, long long* leaf_cnt
+) {
+    long long t = blockIdx.x;
+    if (t >= T) return;
+    extern __shared__ unsigned int sh_cnt[];
+    for (int c = threadIdx.x; c < n_pat; c += blockDim.x) {
+        sh_cnt[c] = 0u;
     }
-    const double* tt = tab + ((long long)t * (1LL << d) + code) * n_ent;
-    double* row = out + r * P;
-    for (long long e = 0; e < n_ent; ++e) {
-        long long j = dst[t * n_ent + e];
-        if (j < 0) break;
-        atomicAdd(row + j, tt[e]);
+    __syncthreads();
+    unsigned char* row_c = codes_T + t * m;
+    for (long long r = threadIdx.x; r < m; r += blockDim.x) {
+        int code = 0;
+        for (int k = 0; k < d; ++k) {
+            if ((double)X[r * u + feat[t * d + k]] > th[t * d + k]) code |= 1 << k;
+        }
+        row_c[r] = (unsigned char)code;
+        atomicAdd(sh_cnt + code, 1u);
     }
+    __syncthreads();
+    for (int c = threadIdx.x; c < n_pat; c += blockDim.x) {
+        leaf_cnt[t * n_pat + c] = (long long)sh_cnt[c];
+    }
+}
+
+extern "C" __global__ void reduce_rows_collapsed(
+    const unsigned char* codes_T, const long long m, const long long T, const int n_pat,
+    const double* tree_main, const double* tree_inter,
+    const double* tree_extra, const int n_extra,
+    double* main_out, double* inter_out, double* extra_out
+) {
+    long long r = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= m) return;
+    double sm = 0.0;
+    double si = 0.0;
+    for (long long t = 0; t < T; ++t) {
+        int c = (int)codes_T[t * m + r];
+        long long tc = t * n_pat + c;
+        sm += tree_main[tc];
+        si += tree_inter[tc];
+        for (int k = 0; k < n_extra; ++k) {
+            extra_out[r * n_extra + k] += tree_extra[tc * n_extra + k];
+        }
+    }
+    main_out[r] = sm;
+    inter_out[r] = si;
+}
+
+extern "C" __global__ void pack_carriers_u64(
+    const float* X, const double* Xmin, const long long m, const long long u,
+    const long long n_words, unsigned long long* car_bits
+) {
+    long long f = blockIdx.x;
+    long long w = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+    if (f >= u || w >= n_words) return;
+    double thr = Xmin[f];
+    long long r0 = w * 64;
+    long long r1 = r0 + 64;
+    if (r1 > m) r1 = m;
+    unsigned long long word = 0ULL;
+    for (long long r = r0; r < r1; ++r) {
+        if ((double)X[r * u + f] > thr) word |= (1ULL << (r - r0));
+    }
+    car_bits[f * n_words + w] = word;
+}
+
+extern "C" __global__ void reduce_pairs_csr_gpu(
+    const unsigned char* codes_T, const long long* leaf_cnt, const unsigned long long* car_bits,
+    const double* tab_flat, const long long* indptr, const long long* pair_trees,
+    const long long* pair_ents, const int* cmask, const long long* pi, const long long* pj,
+    const long long P, const long long m, const int n_pat, const long long n_words,
+    double* s_sum, double* s_abs, double* s_sq, double* s_abs_c, long long* n_c
+) {
+    long long p = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= P) return;
+    long long start = indptr[p];
+    long long end = indptr[p + 1];
+    if (end == start) return;
+
+    if (end - start == 1) {
+        long long t = pair_trees[start];
+        const double* lut = tab_flat + pair_ents[start] * n_pat;
+        const long long* cnt = leaf_cnt + t * n_pat;
+        int cm = cmask[p];
+        double lsum = 0.0, labs = 0.0, lsq = 0.0, labsc = 0.0;
+        long long lnc = 0;
+        for (int c = 0; c < n_pat; ++c) {
+            long long k = cnt[c];
+            if (k) {
+                double z = lut[c];
+                double a = fabs(z);
+                lsum += (double)k * z;
+                labs += (double)k * a;
+                lsq += (double)k * z * z;
+                if (cm >= 0 && ((c & cm) == cm)) {
+                    labsc += (double)k * a;
+                    lnc += k;
+                }
+            }
+        }
+        if (cm < 0) {
+            const unsigned long long* bi = car_bits + pi[p] * n_words;
+            const unsigned long long* bj = car_bits + pj[p] * n_words;
+            const unsigned char* ct = codes_T + t * m;
+            for (long long w = 0; w < n_words; ++w) {
+                unsigned long long jw = bi[w] & bj[w];
+                long long base = w * 64;
+                while (jw) {
+                    int tz = __ffsll((long long)jw) - 1;
+                    labsc += fabs(lut[ct[base + tz]]);
+                    lnc += 1;
+                    jw &= (jw - 1ULL);
+                }
+            }
+        }
+        s_sum[p] += lsum;
+        s_abs[p] += labs;
+        s_sq[p] += lsq;
+        s_abs_c[p] += labsc;
+        n_c[p] += lnc;
+    } else {
+        const unsigned long long* bi = car_bits + pi[p] * n_words;
+        const unsigned long long* bj = car_bits + pj[p] * n_words;
+        double lsum = 0.0, labs = 0.0, lsq = 0.0, labsc = 0.0;
+        long long lnc = 0;
+        for (long long r = 0; r < m; ++r) {
+            double z = 0.0;
+            for (long long idx = start; idx < end; ++idx) {
+                long long t = pair_trees[idx];
+                z += tab_flat[pair_ents[idx] * n_pat + codes_T[t * m + r]];
+            }
+            double a = fabs(z);
+            lsum += z;
+            labs += a;
+            lsq += z * z;
+            unsigned long long mask = 1ULL << (r & 63);
+            long long w = r >> 6;
+            if ((bi[w] & bj[w]) & mask) {
+                labsc += a;
+                lnc += 1;
+            }
+        }
+        s_sum[p] += lsum;
+        s_abs[p] += labs;
+        s_sq[p] += lsq;
+        s_abs_c[p] += labsc;
+        n_c[p] += lnc;
+    }
+}
+
+extern "C" __global__ void extract_pair_columns_gpu(
+    const unsigned char* codes_T, const double* tab_flat,
+    const long long* indptr, const long long* pair_trees, const long long* pair_ents,
+    const long long* col_p, const long long* col_dst,
+    const long long n_req, const long long m, const int n_pat, const long long n_cols,
+    float* pc_out
+) {
+    long long q = blockIdx.x;
+    long long r = (long long)blockIdx.y * blockDim.x + threadIdx.x;
+    if (q >= n_req || r >= m) return;
+    long long p = col_p[q];
+    long long c_out = col_dst[q];
+    long long start = indptr[p];
+    long long end = indptr[p + 1];
+    double s = 0.0;
+    for (long long idx = start; idx < end; ++idx) {
+        s += tab_flat[pair_ents[idx] * n_pat + codes_T[pair_trees[idx] * m + r]];
+    }
+    pc_out[r * n_cols + c_out] = (float)(2.0 * s);
 }
 """
 
@@ -526,97 +1176,219 @@ def interaction_stats_gpu(
     pair_columns_use: npt.NDArray | None = None,
     bin_partitions: list | None = None,
 ) -> Dict[str, Any]:
+    """Atomic-free GPU implementation using compact uint8 codes, 2^d leaf histograms, and pair-CSR."""
     import cupy as cp
 
-    kern = cp.RawKernel(_GPU_SCATTER, "scatter")
-    n = X_use.shape[0]
+    mod = cp.RawModule(code=_GPU_KERNELS)
+    k_codes = mod.get_function("compute_codes_and_hist")
+    k_rows = mod.get_function("reduce_rows_collapsed")
+    k_pack = mod.get_function("pack_carriers_u64")
+    k_pairs = mod.get_function("reduce_pairs_csr_gpu")
+    k_cols = mod.get_function("extract_pair_columns_gpu")
+
+    X_arr = np.asarray(X_use)
+    n, u = X_arr.shape
     P = ob.n_pairs
-    u = X_use.shape[1]
     d = ob.depth
+    n_pat = 1 << d
     T = ob.feat.shape[0]
-    n_ent = ob.tab.shape[2]
-    feat, th = cp.asarray(ob.feat), cp.asarray(ob.th)
-    tab, dst = cp.asarray(ob.tab), cp.asarray(ob.dst)
-    pi, pj, diag = cp.asarray(ob.pair_i), cp.asarray(ob.pair_j), cp.asarray(ob.is_diag)
-    s_sum, s_abs, s_sq = cp.zeros(P), cp.zeros(P), cp.zeros(P)
-    s_abs_c, n_c = cp.zeros(P), cp.zeros(P, dtype=cp.int64)
-    main, inter = np.empty(n), np.empty(n)
-    Xmin = cp.asarray(np.asarray(X_use).min(axis=0).astype(np.float32)) + np.float32(1e-6)
-    sets = {
-        name: (cp.asarray(_lookup(ob, p)), np.zeros(n)) for name, p in (pair_sets_use or {}).items()
-    }
-    cols = None
-    if pair_columns_use is not None:
-        cols = (
-            cp.asarray(_lookup(ob, pair_columns_use)),
-            np.zeros((n, len(pair_columns_use)), dtype=np.float32),
+
+    (
+        tree_main_h,
+        tree_inter_h,
+        tab_flat_h,
+        indptr_h,
+        pair_trees_h,
+        pair_ents_h,
+        valid_t,
+        valid_e,
+        valid_p,
+    ) = ob._get_csr()
+
+    tree_extra_h, bin_names, set_names = _build_tree_extra(
+        ob, valid_t, valid_e, valid_p, bin_partitions, pair_sets_use
+    )
+    n_bins = len(bin_names)
+    n_extra = tree_extra_h.shape[2]
+
+    Xmin_h = (
+        (X_arr.min(axis=0).astype(np.float64) + 1e-6)
+        if n > 0 and u > 0
+        else np.empty(u, dtype=np.float64)
+    )
+    if n > 0 and u > 0 and P > 0:
+        feat_lo, feat_hi = _carrier_split_bounds(np.ascontiguousarray(X_arr), Xmin_h)
+        cmask_h = _build_singleton_carrier_masks(
+            ob.feat, ob.th, indptr_h, pair_trees_h, ob.pair_i, ob.pair_j, feat_lo, feat_hi
         )
-    bin_names = [nm for names, _ in (bin_partitions or []) for nm in names]
-    M = None
-    if bin_names:
-        Mh = np.zeros((P, len(bin_names)))
-        off = 0
-        for names, lab in bin_partitions:
-            ok = lab > 0
-            Mh[np.flatnonzero(ok), off + lab[ok] - 1] = 2.0
-            off += len(names)
-        M = cp.asarray(Mh)
-    lab_sums = np.zeros((n, max(len(bin_names), 1)))
-    Z = None
-    threads = 128
+    else:
+        cmask_h = np.full(P, -1, dtype=np.int32)
+    need_car_bits = bool(P > 0 and np.any(cmask_h < 0))
+
+    feat_d = cp.asarray(ob.feat, dtype=cp.int64)
+    th_d = cp.asarray(ob.th, dtype=cp.float64)
+    tree_main_d = cp.asarray(tree_main_h, dtype=cp.float64)
+    tree_inter_d = cp.asarray(tree_inter_h, dtype=cp.float64)
+    tree_extra_d = cp.asarray(np.ascontiguousarray(tree_extra_h), dtype=cp.float64)
+    tab_flat_d = cp.asarray(tab_flat_h, dtype=cp.float64)
+    indptr_d = cp.asarray(indptr_h, dtype=cp.int64)
+    pair_trees_d = cp.asarray(pair_trees_h, dtype=cp.int64)
+    pair_ents_d = cp.asarray(pair_ents_h, dtype=cp.int64)
+    cmask_d = cp.asarray(cmask_h, dtype=cp.int32)
+    pi_d = cp.asarray(ob.pair_i, dtype=cp.int64)
+    pj_d = cp.asarray(ob.pair_j, dtype=cp.int64)
+    Xmin_d = cp.asarray(Xmin_h, dtype=cp.float64)
+
+    s_sum_d = cp.zeros(P, dtype=cp.float64)
+    s_abs_d = cp.zeros(P, dtype=cp.float64)
+    s_sq_d = cp.zeros(P, dtype=cp.float64)
+    s_abs_c_d = cp.zeros(P, dtype=cp.float64)
+    n_c_d = cp.zeros(P, dtype=cp.int64)
+
+    main = np.empty(n, dtype=np.float64)
+    inter = np.empty(n, dtype=np.float64)
+    extra_out = np.zeros((n, max(n_extra, 1)), dtype=np.float64) if n_extra > 0 else None
+
+    pc_out = None
+    col_p_d = None
+    col_dst_d = None
+    n_req = 0
+    if pair_columns_use is not None:
+        idx_cols = _lookup(ob, pair_columns_use)
+        pc_out = np.zeros((n, len(pair_columns_use)), dtype=np.float32)
+        ok_mask = idx_cols >= 0
+        if np.any(ok_mask):
+            col_p_d = cp.asarray(idx_cols[ok_mask], dtype=cp.int64)
+            col_dst_d = cp.asarray(np.flatnonzero(ok_mask), dtype=cp.int64)
+            n_req = int(ok_mask.sum())
+
+    codes_T_d = None
+    leaf_cnt_d = cp.empty((T, n_pat), dtype=cp.int64)
+    car_bits_d = None
+    threads = 256
+    sh_bytes = n_pat * 4
+
     for a in range(0, n, chunk_size):
         b = min(a + chunk_size, n)
         m = b - a
-        Xc = cp.asarray(np.ascontiguousarray(X_use[a:b], dtype=np.float32))
-        if Z is None or Z.shape[0] != m:
-            Z = cp.empty((m, P))
-        Z.fill(0.0)
-        kern(
-            (m, (T + threads - 1) // threads),
+        n_words = (m + 63) // 64
+        Xc_d = cp.asarray(np.ascontiguousarray(X_arr[a:b], dtype=np.float32))
+        if codes_T_d is None or codes_T_d.shape[1] != m:
+            codes_T_d = cp.empty((T, m), dtype=cp.uint8)
+            car_bits_d = (
+                cp.empty((u, n_words), dtype=cp.uint64)
+                if need_car_bits
+                else cp.empty((1,), dtype=cp.uint64)
+            )
+        if T > 0:
+            k_codes(
+                (T,),
+                (threads,),
+                (
+                    Xc_d,
+                    np.int64(m),
+                    np.int64(u),
+                    feat_d,
+                    th_d,
+                    np.int64(T),
+                    np.int32(d),
+                    np.int32(n_pat),
+                    codes_T_d,
+                    leaf_cnt_d,
+                ),
+                shared_mem=sh_bytes,
+            )
+        main_d = cp.empty(m, dtype=cp.float64)
+        inter_d = cp.empty(m, dtype=cp.float64)
+        extra_d = cp.zeros((m, max(n_extra, 1)), dtype=cp.float64)
+        k_rows(
+            ((m + threads - 1) // threads,),
             (threads,),
             (
-                Xc,
+                codes_T_d,
                 np.int64(m),
-                np.int64(u),
-                feat,
-                th,
-                tab,
-                dst,
                 np.int64(T),
-                np.int32(d),
-                np.int64(n_ent),
-                np.int64(P),
-                Z,
+                np.int32(n_pat),
+                tree_main_d,
+                tree_inter_d,
+                tree_extra_d,
+                np.int32(n_extra),
+                main_d,
+                inter_d,
+                extra_d,
             ),
         )
-        A = cp.abs(Z)
-        s_sum += Z.sum(axis=0)
-        s_abs += A.sum(axis=0)
-        s_sq += (Z * Z).sum(axis=0)
-        car = Xc > Xmin
-        joint = car[:, pi] & car[:, pj]
-        n_c += joint.sum(axis=0)
-        s_abs_c += cp.where(joint, A, 0.0).sum(axis=0)
-        del A, joint, car
-        main[a:b] = cp.asnumpy(Z[:, diag].sum(axis=1))
-        inter[a:b] = cp.asnumpy(2.0 * Z[:, ~diag].sum(axis=1))
-        if M is not None:
-            lab_sums[a:b] = cp.asnumpy(Z @ M)
-        for _, (idx, eff) in sets.items():
-            eff[a:b] = cp.asnumpy(2.0 * Z[:, idx[idx >= 0]].sum(axis=1))
-        if cols is not None:
-            idx, pc = cols
-            ok = cp.asnumpy(idx >= 0)
-            pc[a:b, ok] = cp.asnumpy(2.0 * Z[:, idx[idx >= 0]]).astype(np.float32)
+        main[a:b] = cp.asnumpy(main_d)
+        inter[a:b] = cp.asnumpy(inter_d)
+        if n_extra > 0:
+            extra_out[a:b, :n_extra] = cp.asnumpy(extra_d[:, :n_extra])
+
+        if need_car_bits and u > 0:
+            k_pack(
+                (u, (n_words + 63) // 64),
+                (64,),
+                (Xc_d, Xmin_d, np.int64(m), np.int64(u), np.int64(n_words), car_bits_d),
+            )
+        if P > 0:
+            k_pairs(
+                ((P + threads - 1) // threads,),
+                (threads,),
+                (
+                    codes_T_d,
+                    leaf_cnt_d,
+                    car_bits_d,
+                    tab_flat_d,
+                    indptr_d,
+                    pair_trees_d,
+                    pair_ents_d,
+                    cmask_d,
+                    pi_d,
+                    pj_d,
+                    np.int64(P),
+                    np.int64(m),
+                    np.int32(n_pat),
+                    np.int64(n_words),
+                    s_sum_d,
+                    s_abs_d,
+                    s_sq_d,
+                    s_abs_c_d,
+                    n_c_d,
+                ),
+            )
+        if n_req > 0:
+            pc_d = cp.zeros((m, len(pair_columns_use)), dtype=cp.float32)
+            k_cols(
+                (n_req, (m + threads - 1) // threads),
+                (threads,),
+                (
+                    codes_T_d,
+                    tab_flat_d,
+                    indptr_d,
+                    pair_trees_d,
+                    pair_ents_d,
+                    col_p_d,
+                    col_dst_d,
+                    np.int64(n_req),
+                    np.int64(m),
+                    np.int32(n_pat),
+                    np.int64(len(pair_columns_use)),
+                    pc_d,
+                ),
+            )
+            pc_out[a:b] = cp.asnumpy(pc_d)
+
     return {
-        "sum": cp.asnumpy(s_sum),
-        "abs": cp.asnumpy(s_abs),
-        "sq": cp.asnumpy(s_sq),
-        "abs_carrier": cp.asnumpy(s_abs_c),
-        "n_carrier": cp.asnumpy(n_c),
+        "sum": cp.asnumpy(s_sum_d),
+        "abs": cp.asnumpy(s_abs_d),
+        "sq": cp.asnumpy(s_sq_d),
+        "abs_carrier": cp.asnumpy(s_abs_c_d),
+        "n_carrier": cp.asnumpy(n_c_d),
         "main": main,
         "inter": inter,
-        "sets": {k: v[1] for k, v in sets.items()},
-        "pair_contrib": None if cols is None else cols[1],
-        "bins": {name: lab_sums[:, k] for k, name in enumerate(bin_names)},
+        "sets": {
+            name: (extra_out[:, n_bins + idx].copy() if n_extra > 0 else np.zeros(n))
+            for idx, name in enumerate(set_names)
+        },
+        "pair_contrib": pc_out,
+        "bins": {name: extra_out[:, k].copy() for k, name in enumerate(bin_names)},
     }

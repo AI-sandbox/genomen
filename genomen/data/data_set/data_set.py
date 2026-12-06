@@ -80,6 +80,16 @@ class DataSet:
             f"Shape of {'train' if self.cfg.is_train else ''} data set is {self.genotype.shape}"
         )
 
+    def __getstate__(self) -> dict:
+        state = self.__dict__.copy()
+        state["_ld_table"] = None
+        state["_logger"] = None
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._logger = logging.getLogger(self.__class__.__name__)
+
     def _setup_cache_path(self) -> None:
         """Create a unique cache directory respecting GENOMEN_CACHE_DIR (default ~/.genomen)."""
         base_path = os.path.expanduser(os.environ.get("GENOMEN_CACHE_DIR", "~/.genomen"))

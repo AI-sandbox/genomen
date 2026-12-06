@@ -26,6 +26,31 @@ def _cd_blas_limit(model):
     return threadpool_limits(limits=n, user_api="blas")
 
 
+_CUML_FALLBACK_WARNED = False
+
+
+def _import_linear_cls(cls_name: str, backend: str, logger: logging.Logger):
+    """Import a linear estimator class, falling back to sklearn CPU if cuML is unavailable."""
+    global _CUML_FALLBACK_WARNED
+    if backend == "gpu":
+        try:
+            import cuml
+            import cuml.linear_model as cuml_lm
+
+            cuml.set_global_output_type("numpy")
+            return getattr(cuml_lm, cls_name), True
+        except ImportError:
+            if not _CUML_FALLBACK_WARNED:
+                logger.warning(
+                    "cuML not installed; running linear weak estimators on CPU via scikit-learn "
+                    "while keeping GPU acceleration for tree estimators."
+                )
+                _CUML_FALLBACK_WARNED = True
+    import sklearn.linear_model as sk_lm
+
+    return getattr(sk_lm, cls_name), False
+
+
 class WeakEstimator:
     """Base class for weak estimators trained on sample/variant subsets."""
 
@@ -67,54 +92,20 @@ class WeakEstimator:
                 hp.setdefault("loss", "squared_error")
                 model = SGDRegressor(**hp)
         elif self.cfg.model_name == "linear":
-            if self.cfg.backend == "gpu":
-                try:
-                    if self.cfg.classification:
-                        from cuml.linear_model import LogisticRegression
-                    else:
-                        from cuml.linear_model import LinearRegression
-                    from cuml import set_global_output_type
-
-                    set_global_output_type("numpy")
-                except ImportError as exc:
-                    raise ImportError(
-                        "cuML not found; install optional 'gpu' dependencies to use backend='gpu'."
-                    ) from exc
-            else:
-                if self.cfg.classification:
-                    from sklearn.linear_model import LogisticRegression
-                else:
-                    from sklearn.linear_model import LinearRegression
-
+            cls_name = "LogisticRegression" if self.cfg.classification else "LinearRegression"
+            model_cls, _ = _import_linear_cls(cls_name, self.cfg.backend, self._logger)
             if self.cfg.classification:
                 hp.setdefault("penalty", None)
                 hp.setdefault("random_state", self.cfg.seed)
                 hp.setdefault("n_jobs", self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = LogisticRegression(**hp)
+                model = model_cls(**hp)
             else:
-                model = LinearRegression(**hp)
+                model = model_cls(**hp)
         elif self.cfg.model_name == "linear_l1":
-            if self.cfg.backend == "gpu":
-                try:
-                    if self.cfg.classification:
-                        from cuml.linear_model import LogisticRegression
-                    else:
-                        from cuml.linear_model import Lasso
-                    from cuml import set_global_output_type
-
-                    set_global_output_type("numpy")
-                except ImportError as exc:
-                    raise ImportError(
-                        "cuML not found; install optional 'gpu' dependencies to use backend='gpu'."
-                    ) from exc
-            else:
-                if self.cfg.classification:
-                    from sklearn.linear_model import LogisticRegression
-                else:
-                    from sklearn.linear_model import Lasso
-
+            cls_name = "LogisticRegression" if self.cfg.classification else "Lasso"
+            model_cls, using_gpu = _import_linear_cls(cls_name, self.cfg.backend, self._logger)
             if self.cfg.classification:
                 if ("alpha" in hp) and ("C" not in hp):
                     hp["C"] = 1.0 / hp["alpha"] if hp["alpha"] > 0 else 1e6
@@ -125,13 +116,13 @@ class WeakEstimator:
                 hp.setdefault("n_jobs", 1 if solver == "liblinear" else self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = LogisticRegression(solver=solver, **hp)
+                model = model_cls(solver=solver, **hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
                 solver = hp.pop("solver", "sklearn")
-                if solver == "celer" and self.cfg.backend != "gpu":
+                if solver == "celer" and not using_gpu:
                     from celer import Lasso as CelerLasso
 
                     hp.setdefault("max_iter", 500)
@@ -140,27 +131,10 @@ class WeakEstimator:
                 else:
                     hp.setdefault("random_state", self.cfg.seed)
                     hp.setdefault("max_iter", 4000)
-                    model = Lasso(**hp)
+                    model = model_cls(**hp)
         elif self.cfg.model_name in ("linear_l2", "ridge"):
-            if self.cfg.backend == "gpu":
-                try:
-                    if self.cfg.classification:
-                        from cuml.linear_model import LogisticRegression
-                    else:
-                        from cuml.linear_model import Ridge
-                    from cuml import set_global_output_type
-
-                    set_global_output_type("numpy")
-                except ImportError as exc:
-                    raise ImportError(
-                        "cuML not found; install optional 'gpu' dependencies to use backend='gpu'."
-                    ) from exc
-            else:
-                if self.cfg.classification:
-                    from sklearn.linear_model import LogisticRegression
-                else:
-                    from sklearn.linear_model import Ridge
-
+            cls_name = "LogisticRegression" if self.cfg.classification else "Ridge"
+            model_cls, _ = _import_linear_cls(cls_name, self.cfg.backend, self._logger)
             if self.cfg.classification:
                 if ("alpha" in hp) and ("C" not in hp):
                     hp["C"] = 1.0 / hp["alpha"] if hp["alpha"] > 0 else 1e6
@@ -170,34 +144,17 @@ class WeakEstimator:
                 hp.setdefault("n_jobs", self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = LogisticRegression(**hp)
+                model = model_cls(**hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
                 hp.setdefault("random_state", self.cfg.seed)
                 hp.setdefault("max_iter", 4000)
-                model = Ridge(**hp)
+                model = model_cls(**hp)
         elif self.cfg.model_name == "elasticnet":
-            if self.cfg.backend == "gpu":
-                try:
-                    if self.cfg.classification:
-                        from cuml.linear_model import LogisticRegression
-                    else:
-                        from cuml.linear_model import ElasticNet
-                    from cuml import set_global_output_type
-
-                    set_global_output_type("numpy")
-                except ImportError as exc:
-                    raise ImportError(
-                        "cuML not found; install optional 'gpu' dependencies to use backend='gpu'."
-                    ) from exc
-            else:
-                if self.cfg.classification:
-                    from sklearn.linear_model import LogisticRegression
-                else:
-                    from sklearn.linear_model import ElasticNet
-
+            cls_name = "LogisticRegression" if self.cfg.classification else "ElasticNet"
+            model_cls, _ = _import_linear_cls(cls_name, self.cfg.backend, self._logger)
             if self.cfg.classification:
                 if ("alpha" in hp) and ("C" not in hp):
                     hp["C"] = 1.0 / hp["alpha"] if hp["alpha"] > 0 else 1e6
@@ -209,28 +166,17 @@ class WeakEstimator:
                 hp.setdefault("n_jobs", self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = LogisticRegression(**hp)
+                model = model_cls(**hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
                 hp.setdefault("random_state", self.cfg.seed)
                 hp.setdefault("max_iter", 4000)
-                model = ElasticNet(**hp)
+                model = model_cls(**hp)
         elif self.cfg.model_name == "bayesian":
-            if self.cfg.backend == "gpu":
-                try:
-                    from cuml import set_global_output_type
-                    from cuml.linear_model import BayesianRidge
-
-                    set_global_output_type("numpy")
-                except ImportError as exc:
-                    raise ImportError(
-                        "cuML not found; install optional 'gpu' dependencies to use backend='gpu'."
-                    ) from exc
-            else:
-                from sklearn.linear_model import BayesianRidge
-            model = BayesianRidge(**hp)
+            model_cls, _ = _import_linear_cls("BayesianRidge", self.cfg.backend, self._logger)
+            model = model_cls(**hp)
         else:
             raise ValueError(f"Linear model {self.cfg.model_name} is not supported.")
 

@@ -1,7 +1,10 @@
 import copy
 import logging
 import math
+import multiprocessing
 import os
+import pickle
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -36,6 +39,7 @@ from ...data import DataBatch, DataSet, split
 from ...data.data_set import utils as data_utils
 from ...data.data_set.data_set import copy_train_stats
 from ..configs import GenoConfig, ModelConfig, TrainConfig
+from ..configs.train_config import map_device_to_cuda_visible
 from .geno_aggregator import GenoAggregator
 from .weak_geno_estimator import WeakGenoEstimator, interaction_worker
 
@@ -125,6 +129,183 @@ def fold_averaged_kbest_mask(
     mask = np.zeros(X.shape[1], dtype=bool)
     mask[top] = True
     return mask, scores
+
+
+def _normalize_single_gpu_hyperparams(geno_cfg: GenoConfig, device_id: int = 0) -> None:
+    """Bind GBDT GPU hyperparameters to a single logical GPU `device_id`."""
+    mc = geno_cfg.model_config
+    hp = mc.hyperparameters
+    if geno_cfg.is_ensemble and isinstance(hp, dict):
+        if "catboost" in mc.ensemble_estimator_names:
+            cb_hp = dict(hp.get("catboost") or {})
+            cb_hp["devices"] = str(device_id)
+            hp["catboost"] = cb_hp
+        if "xgboost" in mc.ensemble_estimator_names:
+            xgb_hp = dict(hp.get("xgboost") or {})
+            xgb_hp["device"] = f"cuda:{device_id}"
+            hp["xgboost"] = xgb_hp
+        if "lightgbm" in mc.ensemble_estimator_names:
+            lgb_hp = dict(hp.get("lightgbm") or {})
+            lgb_hp["gpu_device_id"] = int(device_id)
+            hp["lightgbm"] = lgb_hp
+    elif isinstance(hp, dict):
+        if mc.model_name == "catboost":
+            hp["devices"] = str(device_id)
+        elif mc.model_name == "xgboost":
+            hp["device"] = f"cuda:{device_id}"
+        elif mc.model_name == "lightgbm":
+            hp["gpu_device_id"] = int(device_id)
+
+
+def _mp_estimator_worker(
+    dev_idx: int | None,
+    parent_cuda_visible: str | None,
+    bed_cache_mb: int,
+    packed_payload: bytes,
+    task_q,
+    result_q,
+) -> None:
+    """Isolated spawned worker process (1 per GPU or CPU worker) fitting estimator round groups."""
+    try:
+        if dev_idx is not None:
+            os.environ["CUDA_VISIBLE_DEVICES"] = map_device_to_cuda_visible(
+                dev_idx, parent_cuda_visible
+            )
+        os.environ["GENOMEN_BED_CACHE_MB"] = str(bed_cache_mb)
+
+        (
+            geno_cfg,
+            train_cfg_worker,
+            train_data,
+            agg_data,
+            val_data,
+            background_sample_idxs,
+            test_data,
+            fold_ids,
+        ) = pickle.loads(packed_payload)
+
+        if dev_idx is not None:
+            _normalize_single_gpu_hyperparams(geno_cfg, device_id=0)
+
+        est = GenoEstimator(geno_cfg)
+        est.train_cfg = train_cfg_worker
+        est._fold_ids = fold_ids
+        est._fold_group_cache = None
+        est._group_feature_cache = None
+        est._group_fold_scores_cache = None
+        est._trained_sample_idxs = np.array([], dtype=np.uint32)
+
+        while True:
+            item = task_q.get()
+            if item is None:
+                break
+            unit_idx, batch_indices = item
+            est._trained_sample_idxs = np.array([], dtype=np.uint32)
+            est.clump_stats = {}
+            round_results = {}
+            for b in batch_indices:
+                round_results[b] = est._run_round(
+                    b,
+                    train_data,
+                    agg_data,
+                    val_data,
+                    background_sample_idxs,
+                    test_data,
+                    est._get_model_cfgs(),
+                )
+            est._group_feature_cache = None
+            est._group_fold_scores_cache = None
+            est._fold_group_cache = None
+            result_q.put(
+                ("ok", unit_idx, round_results, est._trained_sample_idxs, dict(est.clump_stats))
+            )
+    except BaseException:
+        result_q.put(("err", -1, traceback.format_exc(), None, None))
+
+
+class _SpawnEstimatorPool:
+    """Context manager for isolated spawned worker processes (multi-GPU or multi-worker CPU)."""
+
+    def __init__(
+        self,
+        worker_devices: list[int | None],
+        geno_cfg: GenoConfig,
+        train_cfg_worker: TrainConfig,
+        train_data: DataSet,
+        agg_data: DataSet | None,
+        val_data: DataSet | None,
+        background_sample_idxs: npt.NDArray | None,
+        test_data: DataSet | None,
+        fold_ids: pd.Series | None,
+    ) -> None:
+        self._worker_devices = worker_devices
+        self._n_workers = len(worker_devices)
+        self._parent_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        base_cache_mb = int(os.environ.get("GENOMEN_BED_CACHE_MB", "6144"))
+        self._bed_cache_mb = max(256, base_cache_mb // max(self._n_workers, 1))
+        self._packed_payload = pickle.dumps(
+            (
+                geno_cfg,
+                train_cfg_worker,
+                train_data,
+                agg_data,
+                val_data,
+                background_sample_idxs,
+                test_data,
+                fold_ids,
+            ),
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
+        self._ctx = multiprocessing.get_context("spawn")
+        self._task_q = None
+        self._result_q = None
+        self._procs: list = []
+        self._ready: dict[int, tuple] = {}
+
+    def __enter__(self) -> "_SpawnEstimatorPool":
+        self._task_q = self._ctx.Queue()
+        self._result_q = self._ctx.Queue()
+        for dev in self._worker_devices:
+            p = self._ctx.Process(
+                target=_mp_estimator_worker,
+                args=(
+                    dev,
+                    self._parent_cvd,
+                    self._bed_cache_mb,
+                    self._packed_payload,
+                    self._task_q,
+                    self._result_q,
+                ),
+            )
+            p.start()
+            self._procs.append(p)
+        return self
+
+    def submit(self, unit_idx: int, batch_indices: list[int]) -> None:
+        self._task_q.put((unit_idx, batch_indices))
+
+    def get_unit(self, unit_idx: int) -> tuple:
+        while unit_idx not in self._ready:
+            status, uid, payload, trained_idxs, clump_stats = self._result_q.get()
+            if status != "ok":
+                raise RuntimeError(f"Worker process failed:\n{payload}")
+            self._ready[uid] = (payload, trained_idxs, clump_stats)
+        return self._ready.pop(unit_idx)
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if exc_type is None:
+            for _ in self._procs:
+                self._task_q.put(None)
+            for p in self._procs:
+                p.join(timeout=30)
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=5)
+        else:
+            for p in self._procs:
+                if p.is_alive():
+                    p.terminate()
+                p.join(timeout=5)
 
 
 class GenoEstimator:
@@ -1476,6 +1657,11 @@ class GenoEstimator:
         else:
             est_start, est_end = 0, self.cfg.n_estimators
 
+        user_batch_size = max(1, int(self.train_cfg.batch_size))
+        resolved_devices = self.train_cfg.resolve_devices()
+        if len(resolved_devices) == 1:
+            _normalize_single_gpu_hyperparams(self.cfg, device_id=resolved_devices[0])
+
         n_rounds = self.cfg.n_estimators * fold_mult
         if self.cfg.is_ensemble:
             self.train_cfg.batch_size = len(self.cfg.model_config.ensemble_estimator_names)
@@ -1512,146 +1698,223 @@ class GenoEstimator:
         fold_results: dict = {}
         track_intermediate = self.train_cfg.patience > 0 or self.train_cfg.log_with_wandb
 
+        # Automatic internal multi-worker pool (multi-GPU via `devices`, or multi-worker CPU via `batch_size`)
+        n_logical = est_end - est_start
+        total_batches = end_batch - start_batch
+        work_units: list[list[int]] = []
+        worker_devices: list[int | None] = []
+        if len(resolved_devices) > 1 and total_batches > 1:
+            if self.cfg.is_ensemble and n_logical >= len(resolved_devices):
+                work_units = [
+                    [g * fold_mult + f for f in range(fold_mult)] for g in range(est_start, est_end)
+                ]
+            else:
+                work_units = [[b] for b in range(start_batch, end_batch)]
+            n_workers = min(len(resolved_devices), len(work_units))
+            worker_devices = list(resolved_devices[:n_workers])
+        elif self.cfg.is_ensemble and user_batch_size > 1 and not parallel_folds and n_logical > 1:
+            work_units = [
+                [g * fold_mult + f for f in range(fold_mult)] for g in range(est_start, est_end)
+            ]
+            n_workers = min(user_batch_size, len(work_units))
+            worker_devices = [None] * n_workers
+
+        mp_pool: _SpawnEstimatorPool | None = None
+        mp_round_cache: dict[int, list] = {}
+        batch_to_unit: dict[int, int] = {}
+        next_unit_submit = 0
+        early_stopped = False
+        if worker_devices:
+            if n_folds > 1 and getattr(self.cfg, "fold_shared_partition", True):
+                self._shared_fold_ids(train_data, n_folds)
+            train_cfg_worker = copy.deepcopy(self.train_cfg)
+            train_cfg_worker.n_jobs = max(1, (self.train_cfg.n_jobs or 1) // len(worker_devices))
+            train_cfg_worker.devices = None
+            batch_to_unit = {
+                b: u_idx for u_idx, u_batches in enumerate(work_units) for b in u_batches
+            }
+            self._logger.info(
+                f"Launching {len(worker_devices)} isolated worker processes "
+                f"({'GPUs ' + str(worker_devices) if worker_devices[0] is not None else 'CPU'}) "
+                f"across {len(work_units)} work units..."
+            )
+            mp_pool = _SpawnEstimatorPool(
+                worker_devices=worker_devices,
+                geno_cfg=copy.deepcopy(self.cfg),
+                train_cfg_worker=train_cfg_worker,
+                train_data=train_data,
+                agg_data=agg_data,
+                val_data=val_data,
+                background_sample_idxs=background_sample_idxs,
+                test_data=test_data,
+                fold_ids=self._fold_ids,
+            )
+            mp_pool.__enter__()
+            if self.train_cfg.patience == 0:
+                for u_idx, u_batches in enumerate(work_units):
+                    mp_pool.submit(u_idx, u_batches)
+                next_unit_submit = len(work_units)
+
         progress_bar = tqdm(range(start_batch, end_batch))
-        for local_step, batch_idx in enumerate(progress_bar):
-            if parallel_folds:
-                if batch_idx not in fold_results:
-                    fold_results = self._run_fold_group(
+        try:
+            for local_step, batch_idx in enumerate(progress_bar):
+                if mp_pool is not None:
+                    if batch_idx not in mp_round_cache:
+                        u_idx = batch_to_unit[batch_idx]
+                        while next_unit_submit < min(len(work_units), u_idx + len(worker_devices)):
+                            mp_pool.submit(next_unit_submit, work_units[next_unit_submit])
+                            next_unit_submit += 1
+                        unit_rounds, u_trained, u_clump = mp_pool.get_unit(u_idx)
+                        mp_round_cache.update(unit_rounds)
+                        if u_trained is not None and len(u_trained):
+                            self._trained_sample_idxs = np.union1d(
+                                self._trained_sample_idxs, u_trained
+                            )
+                        if u_clump:
+                            self.clump_stats.update(u_clump)
+                    results = mp_round_cache.pop(batch_idx)
+                elif parallel_folds:
+                    if batch_idx not in fold_results:
+                        fold_results = self._run_fold_group(
+                            batch_idx,
+                            n_batches,
+                            train_data,
+                            agg_data,
+                            val_data,
+                            background_sample_idxs,
+                            test_data,
+                        )
+                    results = fold_results.pop(batch_idx)
+                else:
+                    results = self._run_round(
                         batch_idx,
-                        n_batches,
                         train_data,
                         agg_data,
                         val_data,
                         background_sample_idxs,
                         test_data,
+                        self._get_model_cfgs(),
                     )
-                results = fold_results.pop(batch_idx)
-            else:
-                results = self._run_round(
-                    batch_idx,
-                    train_data,
-                    agg_data,
-                    val_data,
-                    background_sample_idxs,
-                    test_data,
-                    self._get_model_cfgs(),
-                )
 
-            (
-                batch_weak_estimators,
-                batch_agg_preds,
-                batch_agg_scores,
-                batch_val_preds,
-                batch_val_scores,
-                batch_test_preds,
-                batch_test_scores,
-            ) = zip(*results)
+                (
+                    batch_weak_estimators,
+                    batch_agg_preds,
+                    batch_agg_scores,
+                    batch_val_preds,
+                    batch_val_scores,
+                    batch_test_preds,
+                    batch_test_scores,
+                ) = zip(*results)
 
-            weak_estimators.extend(batch_weak_estimators)
-            aggregation_preds.extend(batch_agg_preds)
-            weak_estimator_val_preds.extend(batch_val_preds)
-            weak_estimator_test_preds.extend(batch_test_preds)
-            metrics["geno_aggregation_scores"].extend(batch_agg_scores)
-            metrics["geno_weak_estimator_val"].extend(batch_val_scores)
-            metrics["geno_weak_estimator_test"].extend(batch_test_scores)
+                weak_estimators.extend(batch_weak_estimators)
+                aggregation_preds.extend(batch_agg_preds)
+                weak_estimator_val_preds.extend(batch_val_preds)
+                weak_estimator_test_preds.extend(batch_test_preds)
+                metrics["geno_aggregation_scores"].extend(batch_agg_scores)
+                metrics["geno_weak_estimator_val"].extend(batch_val_scores)
+                metrics["geno_weak_estimator_test"].extend(batch_test_scores)
 
-            is_last_batch = batch_idx == end_batch - 1
-            if track_intermediate or is_last_batch:
-                _group_size = self._filter_group_size()
-                if self.cfg.aggregator_config.hold_out_neeeded:
-                    self.aggregator.calibrate(
-                        agg_scores=metrics["geno_aggregation_scores"],
-                        agg_preds=aggregation_preds,
-                        agg_labels=agg_labels,
-                        agg_sample_weight=agg_sample_weight,
-                        group_size=_group_size,
+                is_last_batch = batch_idx == end_batch - 1
+                if track_intermediate or is_last_batch:
+                    _group_size = self._filter_group_size()
+                    if self.cfg.aggregator_config.hold_out_neeeded:
+                        self.aggregator.calibrate(
+                            agg_scores=metrics["geno_aggregation_scores"],
+                            agg_preds=aggregation_preds,
+                            agg_labels=agg_labels,
+                            agg_sample_weight=agg_sample_weight,
+                            group_size=_group_size,
+                        )
+                    else:
+                        self.aggregator.calibrate(
+                            agg_scores=metrics["geno_weak_estimator_val"],
+                            group_size=_group_size,
+                        )
+
+                batch_strong_val_metric = None
+                if val_data and (track_intermediate or is_last_batch):
+                    y_val = val_data.get_labels(use_resids=False)
+                    batch_strong_val_pred = self.aggregator(weak_estimator_val_preds)
+                    batch_strong_val_metric = utils.score(
+                        y_val,
+                        batch_strong_val_pred,
+                        self.train_cfg.scorer,
+                        val_data.cfg.classification,
+                    )
+                    metrics["geno_strong_estimator_val"].append(batch_strong_val_metric)
+
+                if test_data and (track_intermediate or is_last_batch):
+                    y_test = test_data.get_labels(use_resids=False)
+                    batch_strong_test_pred = self.aggregator(weak_estimator_test_preds)
+                    batch_strong_test_metric = utils.score(
+                        y_test,
+                        batch_strong_test_pred,
+                        self.train_cfg.scorer,
+                        test_data.cfg.classification,
+                    )
+                    metrics["geno_strong_estimator_test"].append(batch_strong_test_metric)
+
+                if self.train_cfg.patience > 0:
+                    if val_data is None:
+                        raise ValueError("Cannot use early stopping without validation set!")
+                    if batch_strong_val_metric > current_best_val:
+                        current_best_val = batch_strong_val_metric
+                        best_iter = local_step
+                        patience_counter = 0
+                    else:
+                        patience_counter += 1
+                    if patience_counter >= self.train_cfg.patience:
+                        early_stopped = True
+                        break
+
+                if self.train_cfg.log_with_wandb:
+                    strong_metrics = {
+                        k: metrics[k][-1]
+                        for k in [
+                            "geno_strong_estimator_train",
+                            "geno_strong_estimator_val",
+                            "geno_strong_estimator_test",
+                        ]
+                        if metrics[k]
+                    }
+                    weak_metrics = {
+                        k: metrics[k][-self.train_cfg.batch_size :]
+                        for k in [
+                            "geno_weak_estimator_val",
+                            "geno_weak_estimator_test",
+                            "geno_aggregation_scores",
+                        ]
+                        if metrics[k]
+                    }
+                    estimator_idx = batch_idx * self.train_cfg.batch_size
+                    for i in range(self.train_cfg.batch_size):
+                        log_payload = {"estimator_idx": estimator_idx + i}
+                        if strong_metrics and i == 0:
+                            log_payload.update(strong_metrics)
+                        log_payload.update({k: v[i] for k, v in weak_metrics.items()})
+                        if self.cfg.is_ensemble:
+                            model_name = batch_weak_estimators[i].cfg.model_name
+                            log_payload["estimator_type"] = model_name
+                            for k, v in weak_metrics.items():
+                                log_payload[f"{k}_{model_name}"] = v[i]
+                        wandb.log(log_payload, step=estimator_idx + i)
+
+                if val_data and batch_strong_val_metric is not None:
+                    latest_weak = sum(metrics["geno_weak_estimator_val"]) / len(
+                        metrics["geno_weak_estimator_val"]
+                    )
+                    progress_bar.set_description(
+                        f"Batch={batch_idx}: Avg weak val {self.train_cfg.scorer}={latest_weak:.4f} - "
+                        f"Strong val {self.train_cfg.scorer}={batch_strong_val_metric:.4f} - "
+                        f"Trained={(local_step + 1) * self.train_cfg.batch_size}"
                     )
                 else:
-                    self.aggregator.calibrate(
-                        agg_scores=metrics["geno_weak_estimator_val"],
-                        group_size=_group_size,
+                    progress_bar.set_description(
+                        f"Batch={batch_idx} - Trained={(local_step + 1) * self.train_cfg.batch_size}"
                     )
-
-            batch_strong_val_metric = None
-            if val_data and (track_intermediate or is_last_batch):
-                y_val = val_data.get_labels(use_resids=False)
-                batch_strong_val_pred = self.aggregator(weak_estimator_val_preds)
-                batch_strong_val_metric = utils.score(
-                    y_val,
-                    batch_strong_val_pred,
-                    self.train_cfg.scorer,
-                    val_data.cfg.classification,
-                )
-                metrics["geno_strong_estimator_val"].append(batch_strong_val_metric)
-
-            if test_data and (track_intermediate or is_last_batch):
-                y_test = test_data.get_labels(use_resids=False)
-                batch_strong_test_pred = self.aggregator(weak_estimator_test_preds)
-                batch_strong_test_metric = utils.score(
-                    y_test,
-                    batch_strong_test_pred,
-                    self.train_cfg.scorer,
-                    test_data.cfg.classification,
-                )
-                metrics["geno_strong_estimator_test"].append(batch_strong_test_metric)
-
-            if self.train_cfg.patience > 0:
-                if val_data is None:
-                    raise ValueError("Cannot use early stopping without validation set!")
-                if batch_strong_val_metric > current_best_val:
-                    current_best_val = batch_strong_val_metric
-                    best_iter = local_step
-                    patience_counter = 0
-                else:
-                    patience_counter += 1
-                if patience_counter >= self.train_cfg.patience:
-                    break
-
-            if self.train_cfg.log_with_wandb:
-                strong_metrics = {
-                    k: metrics[k][-1]
-                    for k in [
-                        "geno_strong_estimator_train",
-                        "geno_strong_estimator_val",
-                        "geno_strong_estimator_test",
-                    ]
-                    if metrics[k]
-                }
-                weak_metrics = {
-                    k: metrics[k][-self.train_cfg.batch_size :]
-                    for k in [
-                        "geno_weak_estimator_val",
-                        "geno_weak_estimator_test",
-                        "geno_aggregation_scores",
-                    ]
-                    if metrics[k]
-                }
-                estimator_idx = batch_idx * self.train_cfg.batch_size
-                for i in range(self.train_cfg.batch_size):
-                    log_payload = {"estimator_idx": estimator_idx + i}
-                    if strong_metrics and i == 0:
-                        log_payload.update(strong_metrics)
-                    log_payload.update({k: v[i] for k, v in weak_metrics.items()})
-                    if self.cfg.is_ensemble:
-                        model_name = batch_weak_estimators[i].cfg.model_name
-                        log_payload["estimator_type"] = model_name
-                        for k, v in weak_metrics.items():
-                            log_payload[f"{k}_{model_name}"] = v[i]
-                    wandb.log(log_payload, step=estimator_idx + i)
-
-            if val_data and batch_strong_val_metric is not None:
-                latest_weak = sum(metrics["geno_weak_estimator_val"]) / len(
-                    metrics["geno_weak_estimator_val"]
-                )
-                progress_bar.set_description(
-                    f"Batch={batch_idx}: Avg weak val {self.train_cfg.scorer}={latest_weak:.4f} - "
-                    f"Strong val {self.train_cfg.scorer}={batch_strong_val_metric:.4f} - "
-                    f"Trained={(local_step + 1) * self.train_cfg.batch_size}"
-                )
-            else:
-                progress_bar.set_description(
-                    f"Batch={batch_idx} - Trained={(local_step + 1) * self.train_cfg.batch_size}"
-                )
+        finally:
+            if mp_pool is not None:
+                mp_pool.__exit__(StopIteration if early_stopped else None, None, None)
 
         self._fold_group_cache = None
         self._group_fold_scores_cache = None

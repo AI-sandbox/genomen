@@ -240,3 +240,149 @@ def test_weak_estimator_gpu_and_speed_defaults():
     m_sk.fit(X, y)
     m_cel.fit(X, y)
     np.testing.assert_allclose(m_sk.model.coef_, m_cel.model.coef_, atol=1e-3)
+
+    # linear_l1 with backend="gpu" gracefully falls back to sklearn CPU if cuML is not installed
+    m_gpu_lin = WeakEstimator(
+        ModelConfig(
+            model_name="linear_l1",
+            classification=False,
+            backend="gpu",
+            hyperparameters={"alpha": 0.05},
+            seed=0,
+        )
+    )
+    m_gpu_lin.fit(X, y)
+    np.testing.assert_allclose(m_gpu_lin.model.coef_, m_sk.model.coef_, atol=1e-6)
+
+
+def test_devices_parsing_and_slurm_cuda_visible_mapping(monkeypatch):
+    """Verify TrainConfig.devices parsing and SLURM CUDA_VISIBLE_DEVICES logical-to-physical mapping."""
+    from genomen.model.configs.train_config import (
+        map_device_to_cuda_visible,
+        parse_devices_spec,
+    )
+
+    assert parse_devices_spec(None) == []
+    assert parse_devices_spec([0, 1, 2, 3]) == [0, 1, 2, 3]
+    assert parse_devices_spec("0,1,2,3") == [0, 1, 2, 3]
+    assert parse_devices_spec("0:2:3") == [0, 2, 3]
+    assert parse_devices_spec("0-3") == [0, 1, 2, 3]
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3,5,7")
+    assert parse_devices_spec("auto") == [0, 1, 2, 3]
+    assert TrainConfig(classification=False, backend="gpu", devices="auto").resolve_devices() == [
+        0,
+        1,
+        2,
+        3,
+    ]
+    assert map_device_to_cuda_visible(0, "2,3,5,7") == "2"
+    assert map_device_to_cuda_visible(2, "2,3,5,7") == "5"
+    assert map_device_to_cuda_visible(3, None) == "3"
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert parse_devices_spec("auto") == []
+
+
+def test_spawn_multi_worker_matches_serial_bit_for_bit(tmp_path, monkeypatch):
+    """Automatic internal spawned worker pool (`batch_size=2` on ensemble) matches serial fit bit-for-bit."""
+    demo_dir = Path(__file__).resolve().parents[1] / "data" / "demo"
+    monkeypatch.setenv("GENOMEN_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("RESULT_PATH", str(tmp_path / "results"))
+
+    master_df = pd.read_csv(demo_dir / "demo_master.phe", sep="\t")
+    rng_y = np.random.default_rng(19)
+    master_df["CONT_PHENO"] = (
+        0.5 * master_df["PHENO1"].to_numpy(dtype=float)
+        + 0.02 * master_df["age"].to_numpy(dtype=float)
+        + rng_y.normal(size=len(master_df))
+    )
+    master_path = tmp_path / "demo_master_cont.phe"
+    master_df.to_csv(master_path, sep="\t", index=False)
+
+    monkeypatch.setenv("BED_PATH", str(demo_dir / "demo.bed"))
+    monkeypatch.setenv("BIM_PATH", str(demo_dir / "demo.bim"))
+    monkeypatch.setenv("FAM_PATH", str(demo_dir / "demo.fam"))
+    monkeypatch.setenv("MASTER_PATH", str(master_path))
+
+    ds_cfg = DataSetConfig(
+        phenotype_id="CONT_PHENO",
+        classification=False,
+        populations=["demo"],
+        maf_threshold=0.01,
+        missingness_threshold=0.2,
+        ld_r2_window_kb=500.0,
+        ld_r2_n=500,
+        ld_r2_min=0.01,
+        covar_config=CovarConfig(include_covars=True, covar_keys=["age", "sex"]),
+        sample_sampling=SampleSamplingConfig(strat="random", max_samples=None),
+        variant_sampling=VariantSamplingConfig(strat="random", max_features=80),
+    )
+
+    def _fit_with_batch_size(bs: int):
+        full = DataSet(ds_cfg)
+        tr, te, va = split(full, split_by_col=("split", ("train", "test", "val")))
+        geno_cfg = GenoConfig(
+            n_estimators=4,
+            sample_folds=2,
+            fold_mode="cv",
+            fold_shared_partition=True,
+            fold_shared_features=True,
+            fold_select_controls="fit",
+            clump_r2=0.5,
+            clump_select="sample",
+            compute_interactions=True,
+            keep_member_interactions=True,
+            n_shap_background=60,
+            preprocessing_config=GenoPreprocessingConfig(
+                feature_selection=FeatureSelectionConfig(method="k_best", k=30)
+            ),
+            model_config=ModelConfig(
+                model_name="ensemble",
+                ensemble_estimator_names=["linear_l1", "catboost"],
+                hyperparameters={
+                    "linear_l1": {"alpha": 0.05},
+                    "catboost": {
+                        "iterations": 12,
+                        "depth": 3,
+                        "learning_rate": 0.1,
+                        "border_count": 4,
+                    },
+                },
+            ),
+            aggregator_config=AggregatorConfig(filter_strat="none", agg_strat="mean"),
+        )
+        tcfg = TrainConfig(
+            classification=False,
+            batch_size=bs,
+            patience=0,
+            seed=42,
+            n_jobs=2,
+            compute_shap=True,
+            save_model=False,
+            save_annotation=False,
+            log_with_wandb=False,
+        )
+        model = GenomenModel(
+            GenomenModelConfig(classification=False, include_covars=True, geno_config=geno_cfg)
+        )
+        model.fit(tr, va, train_cfg=tcfg, test_data=te)
+        return model, te
+
+    m_serial, te_ref = _fit_with_batch_size(1)
+    m_parallel, _ = _fit_with_batch_size(2)
+
+    _, _, pred_s = m_serial.predict(te_ref)
+    _, _, pred_p = m_parallel.predict(te_ref)
+
+    np.testing.assert_allclose(pred_p, pred_s, atol=1e-10, rtol=1e-10)
+    assert len(m_parallel.geno_model.model) == len(m_serial.geno_model.model)
+    assert len(m_parallel.geno_model.member_variants) == len(m_serial.geno_model.member_variants)
+    assert len(m_parallel.geno_model.member_interactions) == len(
+        m_serial.geno_model.member_interactions
+    )
+    assert m_parallel.geno_model.clump_stats.keys() == m_serial.geno_model.clump_stats.keys()
+    sel_s = m_serial.select_interactions()
+    sel_p = m_parallel.select_interactions()
+    assert sel_p["summary"]["n_tests_trans"] == sel_s["summary"]["n_tests_trans"]
+    assert sel_p["summary"]["n_tests_cis"] == sel_s["summary"]["n_tests_cis"]

@@ -250,6 +250,28 @@ class GenoSet:
             _packed_cache=self._packed_cache,
         )
 
+    def __getstate__(self) -> dict:
+        return {
+            "_bed_path": self._bed_path,
+            "annotation_df": self.annotation_df,
+            "n_samples": self.n_samples,
+            "n_total_samples": self.n_total_samples,
+            "_preloaded": self._preloaded,
+            "_preloaded_sample_idxs": self._preloaded_sample_idxs,
+            "_preloaded_variant_idxs": self._preloaded_variant_idxs,
+        }
+
+    def __setstate__(self, state: dict) -> None:
+        self.__init__(
+            state["_bed_path"],
+            state["annotation_df"],
+            state["n_samples"],
+            state["n_total_samples"],
+        )
+        self._preloaded = state["_preloaded"]
+        self._preloaded_sample_idxs = state["_preloaded_sample_idxs"]
+        self._preloaded_variant_idxs = state["_preloaded_variant_idxs"]
+
     def preload(
         self,
         sample_idxs: npt.ArrayLike,

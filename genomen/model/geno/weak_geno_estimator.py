@@ -196,7 +196,20 @@ class WeakGenoEstimator(WeakEstimator):
                 masker = shap.maskers.Independent(X_bg, max_samples=len(X_bg))
                 explainer = shap.LinearExplainer(self.model, masker=masker)
                 shap_values = explainer.shap_values(X_explain)
-        elif self.cfg.model_name in ("lightgbm", "xgboost", "catboost"):
+        elif self.cfg.model_name == "catboost":
+            from catboost import Pool
+
+            n_threads = int(self.cfg.n_jobs) if self.cfg.n_jobs and self.cfg.n_jobs > 0 else -1
+            shap_raw = self.model.get_feature_importance(
+                Pool(X_explain), type="ShapValues", thread_count=n_threads
+            )
+            shap_values = np.asarray(shap_raw)[:, :-1]
+        elif self.cfg.model_name == "xgboost" and self.cfg.backend == "gpu":
+            import xgboost as xgb
+
+            shap_raw = self.model.get_booster().predict(xgb.DMatrix(X_explain), pred_contribs=True)
+            shap_values = np.asarray(shap_raw)[:, :-1]
+        elif self.cfg.model_name in ("lightgbm", "xgboost"):
             explainer = shap.TreeExplainer(
                 self.model,
                 feature_perturbation="tree_path_dependent",
@@ -373,7 +386,16 @@ class WeakGenoEstimator(WeakEstimator):
             self.local_accuracy_max_err = None
             return
 
-        explainer_cls = shap.explainers.GPUTree if self.cfg.backend == "gpu" else shap.TreeExplainer
+        explainer_cls = shap.TreeExplainer
+        if self.cfg.backend == "gpu":
+            import importlib.util
+
+            if importlib.util.find_spec("shap._cext_gpu") is not None:
+                explainer_cls = shap.explainers.GPUTree
+            else:
+                self._logger.debug(
+                    "shap._cext_gpu not available; using CPU TreeExplainer for interactions."
+                )
 
         n_features = X_explain.shape[1]
         raw_offset = 0.0
