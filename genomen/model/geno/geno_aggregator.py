@@ -27,6 +27,7 @@ class GenoAggregator:
         self.agg_scores: npt.NDArray | None = None
         self.filter_mask: npt.NDArray | None = None
         self.agg_weights: npt.NDArray = np.array([], dtype=float)
+        self.member_weights: npt.NDArray | None = None
         self.eps = 1e-7
 
     def _filter(self, group_size: int = 1):
@@ -209,6 +210,19 @@ class GenoAggregator:
 
                 self._aggregation_fn = partial(self._rank_mean, filter_mask=self.filter_mask)
             case "loss-weighted-average":
+                self._aggregation_fn = partial(
+                    self._loss_weighted_avg,
+                    weights=self.agg_weights,
+                    filter_mask=self.filter_mask,
+                )
+            case "type-weighted":
+                n = len(self.agg_scores)
+                w = (
+                    self.member_weights
+                    if self.member_weights is not None and len(self.member_weights) == n
+                    else np.ones(n)
+                )
+                self.agg_weights = np.asarray(w, dtype=float)
                 self._aggregation_fn = partial(
                     self._loss_weighted_avg,
                     weights=self.agg_weights,

@@ -386,3 +386,170 @@ def test_spawn_multi_worker_matches_serial_bit_for_bit(tmp_path, monkeypatch):
     sel_p = m_parallel.select_interactions()
     assert sel_p["summary"]["n_tests_trans"] == sel_s["summary"]["n_tests_trans"]
     assert sel_p["summary"]["n_tests_cis"] == sel_s["summary"]["n_tests_cis"]
+
+
+def test_oof_eval_type_weights_and_min_tree_weight_floor(tmp_path, monkeypatch):
+    """Verify oof_eval, filter_score='oof', NNLS type_weights ('oof' & 'val'), min_tree_weight=0.01 floor,
+    and bit-for-bit parity across spawned multi-worker pool."""
+    # 1. Config defaults & hold-out logic
+    agg_default = AggregatorConfig()
+    assert agg_default.min_tree_weight == 0.01
+    assert agg_default.type_weights == "none"
+    assert agg_default.filter_score == "agg"
+
+    agg_oof_filter = AggregatorConfig(filter_strat="top-p-percentile", p=0.5, filter_score="oof")
+    assert agg_oof_filter.hold_out_neeeded is False
+
+    # 2. Direct unit test of min_tree_weight floor when NNLS assigns 0 to tree
+    from genomen.model.geno.geno_aggregator import GenoAggregator
+
+    est_floor = GenoEstimator(
+        GenoConfig(
+            aggregator_config=AggregatorConfig(type_weights="oof", min_tree_weight=0.01),
+            oof_eval=True,
+        )
+    )
+    est_floor.train_cfg = TrainConfig(classification=False, scorer="r2", seed=0)
+    est_floor.aggregator = GenoAggregator(
+        classification=False, cfg=est_floor.cfg.aggregator_config, scorer="r2"
+    )
+    est_floor._oof_classification = False
+    rng = np.random.default_rng(7)
+    y_lin = rng.normal(size=200)
+    est_floor.oof_predictions = pd.DataFrame(
+        {
+            "sample_idx": np.arange(200),
+            "fold": np.arange(200) % 2,
+            "y": y_lin,
+            "pred_linear_kept": y_lin,  # perfect linear predictor
+            "pred_tree_kept": -y_lin + rng.normal(scale=2.0, size=200),  # anti-correlated tree
+        }
+    )
+    dummy_members = [
+        SimpleNamespace(cfg=ModelConfig(model_name="linear_l1")),
+        SimpleNamespace(cfg=ModelConfig(model_name="catboost")),
+        SimpleNamespace(cfg=ModelConfig(model_name="linear_l1")),
+        SimpleNamespace(cfg=ModelConfig(model_name="catboost")),
+    ]
+    est_floor._fit_type_weights(dummy_members, np.arange(4), [], None)
+    assert est_floor.type_weights["source"] == "oof"
+    np.testing.assert_allclose(est_floor.type_weights["tree"], 0.01, atol=1e-12)
+    np.testing.assert_allclose(est_floor.type_weights["linear"], 0.99, atol=1e-12)
+    assert est_floor.aggregator.cfg.agg_strat == "type-weighted"
+    np.testing.assert_allclose(est_floor.aggregator.agg_weights, [0.495, 0.005, 0.495, 0.005])
+    assert "type_weighted" in est_floor.oof_scores
+
+    # 3. End-to-end demo continuous trait with val_data=None (trainval), oof_eval=True,
+    #    type_weights='oof', min_tree_weight=0.01, serial vs 2-worker spawn pool
+    demo_dir = Path(__file__).resolve().parents[1] / "data" / "demo"
+    monkeypatch.setenv("GENOMEN_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("RESULT_PATH", str(tmp_path / "results"))
+
+    master_df = pd.read_csv(demo_dir / "demo_master.phe", sep="\t")
+    rng_y = np.random.default_rng(31)
+    master_df["CONT_OOF"] = (
+        3.0 * master_df["PHENO1"].to_numpy(dtype=float)
+        + 0.02 * master_df["age"].to_numpy(dtype=float)
+        + 0.3 * rng_y.normal(size=len(master_df))
+    )
+    master_path = tmp_path / "demo_master_oof.phe"
+    master_df.to_csv(master_path, sep="\t", index=False)
+
+    monkeypatch.setenv("BED_PATH", str(demo_dir / "demo.bed"))
+    monkeypatch.setenv("BIM_PATH", str(demo_dir / "demo.bim"))
+    monkeypatch.setenv("FAM_PATH", str(demo_dir / "demo.fam"))
+    monkeypatch.setenv("MASTER_PATH", str(master_path))
+
+    ds_cfg = DataSetConfig(
+        phenotype_id="CONT_OOF",
+        classification=False,
+        populations=["demo"],
+        maf_threshold=0.01,
+        missingness_threshold=0.2,
+        ld_r2_window_kb=500.0,
+        ld_r2_n=500,
+        ld_r2_min=0.01,
+        covar_config=CovarConfig(include_covars=True, covar_keys=["age", "sex"]),
+        sample_sampling=SampleSamplingConfig(strat="random", max_samples=None),
+        variant_sampling=VariantSamplingConfig(strat="random", max_features=80),
+    )
+
+    def _fit_oof(bs: int):
+        full = DataSet(ds_cfg)
+        tr, te, _ = split(full, split_by_col=("split", ("train", "test", "val")))
+        geno_cfg = GenoConfig(
+            n_estimators=2,
+            sample_folds=2,
+            fold_mode="cv",
+            fold_shared_partition=True,
+            fold_shared_features=True,
+            fold_select_controls="fit",
+            clump_r2=0.5,
+            oof_eval=True,
+            oof_eval_max=500,
+            compute_interactions=True,
+            decompose_per_individual=True,
+            n_shap_background=60,
+            preprocessing_config=GenoPreprocessingConfig(
+                feature_selection=FeatureSelectionConfig(method="k_best", k=30)
+            ),
+            model_config=ModelConfig(
+                model_name="ensemble",
+                ensemble_estimator_names=["linear_l1", "catboost"],
+                hyperparameters={
+                    "linear_l1": {"alpha": 0.05},
+                    "catboost": {
+                        "iterations": 12,
+                        "depth": 3,
+                        "learning_rate": 0.1,
+                        "border_count": 4,
+                    },
+                },
+            ),
+            aggregator_config=AggregatorConfig(
+                filter_strat="none",
+                agg_strat="mean",
+                type_weights="oof",
+                min_tree_weight=0.01,
+            ),
+        )
+        tcfg = TrainConfig(
+            classification=False,
+            batch_size=bs,
+            patience=0,
+            seed=42,
+            n_jobs=2,
+            compute_shap=True,
+            save_model=False,
+            save_annotation=False,
+            log_with_wandb=False,
+        )
+        m = GenomenModel(
+            GenomenModelConfig(classification=False, include_covars=True, geno_config=geno_cfg)
+        )
+        m.fit(tr, None, train_cfg=tcfg, test_data=te)
+        return m, te
+
+    m1, te_ref = _fit_oof(1)
+    m2, _ = _fit_oof(2)
+
+    gm1, gm2 = m1.geno_model, m2.geno_model
+    assert gm1.oof_predictions is not None and len(gm1.oof_predictions) <= 500
+    assert gm1.oof_scores is not None and "type_weighted" in gm1.oof_scores
+    assert gm1.type_weights is not None
+    assert gm1.type_weights["tree"] >= 0.01 - 1e-12
+    np.testing.assert_allclose(
+        gm1.type_weights["linear"] + gm1.type_weights["tree"], 1.0, atol=1e-12
+    )
+    # Decomposition uses fitted type weights
+    assert gm1.decomposition is not None
+    np.testing.assert_allclose(
+        gm1.decomposition["w_tree"].iloc[0], gm1.type_weights["tree"], atol=1e-12
+    )
+    # Serial vs 2-worker spawn pool matches bit-for-bit
+    _, _, pred1 = m1.predict(te_ref)
+    _, _, pred2 = m2.predict(te_ref)
+    np.testing.assert_allclose(pred2, pred1, atol=1e-10, rtol=1e-10)
+    np.testing.assert_allclose(gm2.type_weights["tree"], gm1.type_weights["tree"], atol=1e-12)
+    for k in gm1.oof_scores:
+        np.testing.assert_allclose(gm2.oof_scores[k], gm1.oof_scores[k], atol=1e-10)

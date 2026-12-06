@@ -149,7 +149,7 @@ class AggregatorConfig:
         default="none",
         metadata={"help": "Method to filter models before aggregation"},
     )
-    agg_strat: Literal["mean", "rank-mean", "loss-weighted-average"] = field(
+    agg_strat: Literal["mean", "rank-mean", "loss-weighted-average", "type-weighted"] = field(
         default="mean", metadata={"help": "Method to aggregate predictions"}
     )
     p: float = field(
@@ -169,6 +169,29 @@ class AggregatorConfig:
             "help": "Minimum score above which an estimator is classified as positively contributing."
         },
     )
+    filter_score: Literal["agg", "oof"] = field(
+        default="agg",
+        metadata={
+            "help": "Score the filter ranks estimators by: 'agg' (default) = score on an extra hold-out "
+            "split of the training set; 'oof' (GenoConfig.sample_folds > 1 with fold_mode='cv' and "
+            "fold_shared_partition=True) = each fold fit's out-of-fold score on its held-out fold."
+        },
+    )
+    type_weights: Literal["none", "val", "oof"] = field(
+        default="none",
+        metadata={
+            "help": "Weight model types of an ensemble (linear vs tree) after training via non-negative "
+            "least squares on the per-type mean predictions on the validation set ('val') or the "
+            "GenoConfig.oof_eval set ('oof'). 'none' (default) keeps uniform weights."
+        },
+    )
+    min_tree_weight: float = field(
+        default=0.01,
+        metadata={
+            "help": "Lower bound on the tree share of type_weights (default 0.01; 0.0 = unconstrained). "
+            "Only applies when type_weights != 'none'."
+        },
+    )
     hold_out_neeeded: bool = field(
         default=False,
         metadata={"help": "Whether an aggregation hold-out split is needed."},
@@ -179,8 +202,13 @@ class AggregatorConfig:
             raise ValueError("Must provide a value for p when using positive filter")
 
         self.hold_out_neeeded = (
-            self.filter_strat != "none" or self.agg_strat == "loss-weighted-average"
-        )
+            self.filter_strat != "none" and self.filter_score != "oof"
+        ) or self.agg_strat == "loss-weighted-average"
+
+        if self.filter_score == "oof" and self.agg_strat == "loss-weighted-average":
+            raise ValueError(
+                "filter_score 'oof' supports agg_strat 'mean' / 'rank-mean' / 'type-weighted' only."
+            )
 
         if self.agg_strat == "loss-weighted-average" and self.temp is None:
             raise ValueError(
@@ -305,6 +333,22 @@ class GenoConfig:
         default=False,
         metadata={
             "help": "With sample_folds > 1: also fit a full-sample ensemble (without interactions) for inference."
+        },
+    )
+    oof_eval: bool = field(
+        default=False,
+        metadata={
+            "help": "Ensemble out-of-fold evaluation (sample_folds > 1, fold_mode='cv', "
+            "fold_shared_partition=True): evaluates each fold-k fit on its held-out slice E_k of a "
+            "fixed training evaluation set E (up to oof_eval_max individuals), populating "
+            "oof_predictions and oof_scores (all / kept / linear / tree / type_weighted)."
+        },
+    )
+    oof_eval_max: Optional[int] = field(
+        default=100_000,
+        metadata={
+            "help": "Maximum number of training individuals in the oof_eval evaluation set E "
+            "(None = all training individuals)."
         },
     )
     preprocessing_config: Optional[GenoPreprocessingConfig] = field(

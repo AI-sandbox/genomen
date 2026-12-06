@@ -197,6 +197,7 @@ def _mp_estimator_worker(
             background_sample_idxs,
             test_data,
             fold_ids,
+            oof_eval_cache,
         ) = pickle.loads(packed_payload)
 
         if dev_idx is not None:
@@ -205,6 +206,7 @@ def _mp_estimator_worker(
         est = GenoEstimator(geno_cfg)
         est.train_cfg = train_cfg_worker
         est._fold_ids = fold_ids
+        est._oof_eval_cache = oof_eval_cache
         est._fold_group_cache = None
         est._group_feature_cache = None
         est._group_fold_scores_cache = None
@@ -262,6 +264,7 @@ class _SpawnEstimatorPool:
         background_sample_idxs: npt.NDArray | None,
         test_data: DataSet | None,
         fold_ids: pd.Series | None,
+        oof_eval_cache: dict | None = None,
     ) -> None:
         self._worker_devices = worker_devices
         self._n_workers = len(worker_devices)
@@ -279,6 +282,7 @@ class _SpawnEstimatorPool:
                 background_sample_idxs,
                 test_data,
                 fold_ids,
+                oof_eval_cache,
             ),
             protocol=pickle.HIGHEST_PROTOCOL,
         )
@@ -395,6 +399,10 @@ class GenoEstimator:
         self.member_interactions: pd.DataFrame | None = None
         self.member_variants: pd.DataFrame | None = None
         self.fold_assignment: pd.DataFrame | None = None
+        self.oof_predictions: pd.DataFrame | None = None
+        self.oof_scores: dict | None = None
+        self.type_weights: dict | None = None
+        self._oof_eval_cache: dict | None = None
         self.clump_stats: dict = {}
 
     def _init_model(self, weak_estimators: List[WeakGenoEstimator]) -> None:
@@ -661,6 +669,8 @@ class GenoEstimator:
             self.decomposition_summary.to_parquet(annotation_dir / "decomposition_summary.parquet")
         if self.fold_assignment is not None:
             self.fold_assignment.to_parquet(annotation_dir / "fold_assignment.parquet")
+        if self.oof_predictions is not None:
+            self.oof_predictions.to_parquet(annotation_dir / "oof_predictions.parquet")
 
     def _precompute_marginal_stats(self, train_data: DataSet, chunk_size: int = 3_000) -> pd.Series:
         """Compute marginal `|corr(g, y)|` and `-ln(p)` (`neglogp`) once across `train_data`."""
@@ -1022,6 +1032,166 @@ class GenoEstimator:
         k = int(getattr(self.cfg, "sample_folds", 0) or 0)
         return g * k if k > 1 else g
 
+    def _filter_score_key(self) -> str:
+        """Metric the filter ranks by when no extra hold-out set is used."""
+        oof = getattr(self.cfg.aggregator_config, "filter_score", "agg") == "oof"
+        return "geno_aggregation_scores" if oof else "geno_weak_estimator_val"
+
+    def _oof_eval_sets(self, train_data: DataSet, n_folds: int) -> dict:
+        """Build the fixed OOF evaluation set E, partitioned by the shared folds {fold: sorted idxs}."""
+        if getattr(self, "_oof_eval_cache", None) is not None:
+            return self._oof_eval_cache
+        fold_of = self._shared_fold_ids(train_data, n_folds)
+        idx = np.asarray(train_data.phenotype.sample_idxs)
+        y = np.asarray(train_data.phenotype.y)
+        cap = getattr(self.cfg, "oof_eval_max", None)
+        rng = np.random.default_rng(self.train_cfg.seed + 104_723)
+        if cap is not None and len(idx) > cap:
+            if train_data.cfg.classification:
+                cases, controls = idx[y == 1], idx[y != 1]
+                if len(cases) > int(cap) // 2:
+                    cases = rng.choice(cases, size=int(cap) // 2, replace=False)
+                n_ctrl = max(0, int(cap) - len(cases))
+                idx = np.r_[
+                    cases, rng.choice(controls, size=min(n_ctrl, len(controls)), replace=False)
+                ]
+            else:
+                idx = rng.choice(idx, size=int(cap), replace=False)
+        f = fold_of.reindex(idx).to_numpy()
+        self._oof_eval_cache = {k: np.sort(idx[f == k]).astype(np.uint32) for k in range(n_folds)}
+        return self._oof_eval_cache
+
+    def _oof_evaluation(
+        self, weak_estimators, aggregation_preds, train_data: DataSet, kept_idx: np.ndarray
+    ) -> None:
+        """Compute ensemble OOF predictions & scores on E (all / kept / linear / tree)."""
+        sets = self._oof_eval_cache
+        if not sets:
+            return
+        K = int(self.cfg.sample_folds)
+        g = self.train_cfg.batch_size if self.cfg.is_ensemble else 1
+        n = len(weak_estimators)
+        kept = np.zeros(n, dtype=bool)
+        kept[kept_idx] = True
+        is_lin = np.array([we.cfg.model_name.startswith("linear") for we in weak_estimators])
+        fold_of_member = (np.arange(n) // g) % K
+        y_ser = pd.Series(
+            np.asarray(train_data.phenotype.y, dtype=float),
+            index=np.asarray(train_data.phenotype.sample_idxs),
+        )
+        cols = {
+            "all": np.ones(n, dtype=bool),
+            "kept": kept,
+            "linear": is_lin,
+            "tree": ~is_lin,
+            "linear_kept": is_lin & kept,
+            "tree_kept": ~is_lin & kept,
+        }
+        frames = []
+        for k, idxs in sets.items():
+            members = np.flatnonzero(fold_of_member == k)
+            frame = pd.DataFrame(
+                {"sample_idx": idxs, "fold": k, "y": y_ser.reindex(idxs).to_numpy()}
+            )
+            for name, sel in cols.items():
+                m = [i for i in members if sel[i] and aggregation_preds[i] is not None]
+                frame[f"pred_{name}"] = (
+                    np.mean([aggregation_preds[i] for i in m], axis=0) if m else np.nan
+                )
+            frames.append(frame)
+        oof = pd.concat(frames, ignore_index=True)
+        self.oof_predictions = oof
+        cls, scorer = train_data.cfg.classification, self.train_cfg.scorer
+        self._oof_classification = cls
+        scores = {}
+        for name in cols:
+            p_ = oof[f"pred_{name}"].to_numpy()
+            ok = np.isfinite(p_)
+            scores[name] = (
+                float(utils.score(oof["y"].to_numpy()[ok], p_[ok], scorer, cls))
+                if ok.sum() > 2
+                else np.nan
+            )
+        self.oof_scores = scores
+        self._logger.info(
+            f"[oof eval] n = {len(oof)}, scores: { {k: round(v, 4) for k, v in scores.items()} }"
+        )
+        if self.train_cfg.log_with_wandb and wandb.run is not None:
+            wandb.log(
+                {
+                    "geno_oof_score_all": scores["all"],
+                    "geno_oof_score": scores["kept"],
+                    "geno_oof_score_linear": scores["linear"],
+                    "geno_oof_score_tree": scores["tree"],
+                }
+            )
+
+    def _fit_type_weights(self, weak_estimators, kept_idx, val_preds, val_data) -> None:
+        """Fit NNLS model-type weights (linear vs tree) with optional min_tree_weight floor."""
+        from scipy.optimize import nnls
+
+        src = self.cfg.aggregator_config.type_weights
+        is_lin = np.array([we.cfg.model_name.startswith("linear") for we in weak_estimators])
+        types = [t for t in ("linear", "tree") if (is_lin if t == "linear" else ~is_lin).any()]
+        if len(types) < 2:
+            return
+        if src == "val":
+            if val_data is None:
+                return
+            V = np.asarray(val_preds, dtype=float)[np.asarray(kept_idx)]
+            X = np.column_stack([V[is_lin].mean(0), V[~is_lin].mean(0)])
+            y = np.asarray(val_data.get_labels(use_resids=False), dtype=float)
+        else:
+            oof = getattr(self, "oof_predictions", None)
+            if oof is None:
+                raise ValueError("type_weights 'oof' needs GenoConfig.oof_eval=True")
+            X = oof[["pred_linear_kept", "pred_tree_kept"]].to_numpy(dtype=float)
+            y = oof["y"].to_numpy(dtype=float)
+        ok = np.isfinite(X).all(1)
+        Xc, yc = X[ok] - X[ok].mean(0), y[ok] - y[ok].mean()
+        w, _ = nnls(Xc, yc)
+        if w.sum() <= 0:
+            self._logger.warning("[type weights] NNLS returned zero weights; keeping plain mean")
+            return
+        w = w / w.sum()
+        w_min = float(getattr(self.cfg.aggregator_config, "min_tree_weight", 0.0) or 0.0)
+        if w[1] < w_min:
+            self._logger.info(
+                f"[type weights] tree share {w[1]:.4f} raised to min_tree_weight {w_min}"
+            )
+            w = np.array([1.0 - w_min, w_min])
+        member_w = np.where(is_lin, w[0] / is_lin.sum(), w[1] / (~is_lin).sum())
+        self.type_weights = {"source": src, "linear": float(w[0]), "tree": float(w[1])}
+        self._logger.info(f"[type weights] {self.type_weights}")
+        agg = self.aggregator
+        agg.cfg.agg_strat = "type-weighted"
+        agg.member_weights = member_w
+        orig = agg.cfg.filter_strat
+        agg.filter_mask = None
+        agg.cfg.filter_strat = "none"
+        try:
+            agg.calibrate(agg_scores=list(np.ones(len(weak_estimators))))
+        finally:
+            agg.cfg.filter_strat = orig
+        oof = getattr(self, "oof_predictions", None)
+        if oof is not None:
+            p_ = w[0] * oof["pred_linear_kept"].to_numpy() + w[1] * oof["pred_tree_kept"].to_numpy()
+            okk = np.isfinite(p_)
+            sc = float(
+                utils.score(
+                    oof["y"].to_numpy()[okk],
+                    p_[okk],
+                    self.train_cfg.scorer,
+                    self._oof_classification,
+                )
+            )
+            self.oof_scores = {**(getattr(self, "oof_scores", None) or {}), "type_weighted": sc}
+        if self.train_cfg.log_with_wandb and wandb.run is not None:
+            payload = {"type_weight_linear": float(w[0]), "type_weight_tree": float(w[1])}
+            if oof is not None:
+                payload["geno_oof_score_type_weighted"] = self.oof_scores["type_weighted"]
+            wandb.log(payload)
+
     def _sample_batches(
         self,
         train_data: DataSet,
@@ -1042,11 +1212,14 @@ class GenoEstimator:
             [],
             [],
         )
+        oof = getattr(self.cfg.aggregator_config, "filter_score", "agg") == "oof"
+        oof_eval = bool(getattr(self.cfg, "oof_eval", False))
         for i in range(n_batches):
             model_idx = (
                 batch_idx if self.cfg.is_ensemble else batch_idx * self.train_cfg.batch_size + i
             )
             batch_seed = self.train_cfg.seed + model_idx
+            held_idxs = None
 
             if n_folds > 1:
                 group, fold = divmod(model_idx, n_folds)
@@ -1086,6 +1259,12 @@ class GenoEstimator:
                 if getattr(self.cfg, "fold_shared_partition", True):
                     fold_of = self._shared_fold_ids(train_data, n_folds)
                     in_fit = (lambda f: f != fold) if cv else (lambda f: f == fold)
+                    if cv:
+                        held_idxs = np.sort(
+                            batch_sample_idxs[fold_of.reindex(batch_sample_idxs).to_numpy() == fold]
+                        ).astype(np.uint32)
+                        if oof_eval:
+                            held_idxs = self._oof_eval_sets(train_data, n_folds)[fold]
                     if ss is not None:
                         if not (train_data.cfg.classification and ss.strat == "balanced"):
                             raise ValueError(
@@ -1207,6 +1386,18 @@ class GenoEstimator:
                 )
             else:
                 agg_batch, val_batch, background_batch, test_batch = _extract()
+
+            if oof or oof_eval:
+                if held_idxs is None:
+                    raise ValueError(
+                        "aggregator_config.filter_score='oof' / GenoConfig.oof_eval require "
+                        "sample_folds > 1, fold_mode='cv', and fold_shared_partition=True."
+                    )
+                agg_batch = (
+                    _DeferredRead(train_data, held_idxs)
+                    if defer
+                    else train_data[held_idxs, variant_idxs]
+                )
 
             agg_batches.append(agg_batch)
             val_batches.append(val_batch)
@@ -1731,6 +1922,10 @@ class GenoEstimator:
 
         self._fold_group_cache = None
         self._fold_ids = None
+        self._oof_eval_cache = None
+        self.oof_predictions = None
+        self.oof_scores = None
+        self.type_weights = None
         self._trained_sample_idxs = np.array([], dtype=np.uint32)
         self._group_feature_cache = None
         self._group_fold_scores_cache = None
@@ -1771,6 +1966,8 @@ class GenoEstimator:
         if worker_devices:
             if n_folds > 1 and getattr(self.cfg, "fold_shared_partition", True):
                 self._shared_fold_ids(train_data, n_folds)
+                if getattr(self.cfg, "oof_eval", False):
+                    self._oof_eval_sets(train_data, n_folds)
             train_cfg_worker = copy.deepcopy(self.train_cfg)
             train_cfg_worker.n_jobs = max(1, (self.train_cfg.n_jobs or 1) // len(worker_devices))
             train_cfg_worker.devices = None
@@ -1792,6 +1989,7 @@ class GenoEstimator:
                 background_sample_idxs=background_sample_idxs,
                 test_data=test_data,
                 fold_ids=self._fold_ids,
+                oof_eval_cache=self._oof_eval_cache,
             )
             mp_pool.__enter__()
             if self.train_cfg.patience == 0:
@@ -1871,7 +2069,7 @@ class GenoEstimator:
                         )
                     else:
                         self.aggregator.calibrate(
-                            agg_scores=metrics["geno_weak_estimator_val"],
+                            agg_scores=metrics[self._filter_score_key()],
                             group_size=_group_size,
                         )
 
@@ -1987,9 +2185,19 @@ class GenoEstimator:
                     )
                 else:
                     self.aggregator.calibrate(
-                        agg_scores=metrics["geno_weak_estimator_val"][:best_n_estimators],
+                        agg_scores=metrics[self._filter_score_key()][:best_n_estimators],
                         group_size=_group_size,
                     )
+
+        kept_idx = (
+            np.arange(len(weak_estimators))
+            if self.aggregator.filter_mask is None
+            else np.flatnonzero(
+                np.asarray(self.aggregator.filter_mask[: len(weak_estimators)], dtype=bool)
+            )
+        )
+        if getattr(self.cfg, "oof_eval", False):
+            self._oof_evaluation(weak_estimators, aggregation_preds, train_data, kept_idx)
 
         n_final_estimators = len(weak_estimators)
         final_filter_mask = self.aggregator.filter_mask
@@ -2015,7 +2223,7 @@ class GenoEstimator:
             filtered_val_scores = [
                 s
                 for s, keep in zip(
-                    metrics["geno_weak_estimator_val"][:n_final_estimators], final_filter_mask
+                    metrics[self._filter_score_key()][:n_final_estimators], final_filter_mask
                 )
                 if keep
             ]
@@ -2034,6 +2242,9 @@ class GenoEstimator:
                     self.aggregator.calibrate(agg_scores=filtered_val_scores)
             finally:
                 self.aggregator.cfg.filter_strat = original_filter_strat
+
+        if getattr(self.cfg.aggregator_config, "type_weights", "none") != "none":
+            self._fit_type_weights(weak_estimators, kept_idx, weak_estimator_val_preds, val_data)
 
         self._init_model(weak_estimators)
         # Preserve full-panel marginal stats (neglogp, LD_SCORE) on self.annotation_df if available
@@ -2198,7 +2409,7 @@ class GenoEstimator:
         kept = np.asarray(kept, dtype=bool)
         if strat == "mean":
             w = kept.astype(float)
-        elif strat == "loss-weighted-average":
+        elif strat in ("loss-weighted-average", "type-weighted"):
             w = np.asarray(self.aggregator.agg_weights, dtype=float)
             w = w * kept if len(w) == len(kept) else kept.astype(float)
         else:
