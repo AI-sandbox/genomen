@@ -4,6 +4,7 @@ import math
 import multiprocessing
 import os
 import pickle
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -161,6 +162,7 @@ def _mp_estimator_worker(
     dev_idx: int | None,
     parent_cuda_visible: str | None,
     bed_cache_mb: int,
+    worker_n_jobs: int,
     packed_payload: bytes,
     task_q,
     result_q,
@@ -172,6 +174,19 @@ def _mp_estimator_worker(
                 dev_idx, parent_cuda_visible
             )
         os.environ["GENOMEN_BED_CACHE_MB"] = str(bed_cache_mb)
+        os.environ["GENOMEN_BED_THREADS"] = str(max(1, min(8, worker_n_jobs)))
+        try:
+            from threadpoolctl import threadpool_limits
+
+            threadpool_limits(limits=max(1, int(worker_n_jobs)))
+        except Exception:
+            pass
+        try:
+            import numba
+
+            numba.set_num_threads(max(1, int(worker_n_jobs)))
+        except Exception:
+            pass
 
         (
             geno_cfg,
@@ -194,6 +209,7 @@ def _mp_estimator_worker(
         est._group_feature_cache = None
         est._group_fold_scores_cache = None
         est._trained_sample_idxs = np.array([], dtype=np.uint32)
+        tag = f"gpu={dev_idx}" if dev_idx is not None else f"pid={os.getpid()}"
 
         while True:
             item = task_q.get()
@@ -204,7 +220,8 @@ def _mp_estimator_worker(
             est.clump_stats = {}
             round_results = {}
             for b in batch_indices:
-                round_results[b] = est._run_round(
+                t0 = time.perf_counter()
+                res_b = est._run_round(
                     b,
                     train_data,
                     agg_data,
@@ -212,6 +229,14 @@ def _mp_estimator_worker(
                     background_sample_idxs,
                     test_data,
                     est._get_model_cfgs(),
+                )
+                round_results[b] = res_b
+                parts = ", ".join(
+                    f"{w.cfg.model_name}={getattr(w, '_last_fit_seconds', 0.0):.1f}s"
+                    for w, *_ in res_b
+                )
+                est._logger.info(
+                    f"[worker {tag}] finished round {b} in {time.perf_counter() - t0:.1f}s ({parts})"
                 )
             est._group_feature_cache = None
             est._group_fold_scores_cache = None
@@ -240,6 +265,7 @@ class _SpawnEstimatorPool:
     ) -> None:
         self._worker_devices = worker_devices
         self._n_workers = len(worker_devices)
+        self._worker_n_jobs = max(1, int(train_cfg_worker.n_jobs or 1))
         self._parent_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
         base_cache_mb = int(os.environ.get("GENOMEN_BED_CACHE_MB", "6144"))
         self._bed_cache_mb = max(256, base_cache_mb // max(self._n_workers, 1))
@@ -265,20 +291,38 @@ class _SpawnEstimatorPool:
     def __enter__(self) -> "_SpawnEstimatorPool":
         self._task_q = self._ctx.Queue()
         self._result_q = self._ctx.Queue()
-        for dev in self._worker_devices:
-            p = self._ctx.Process(
-                target=_mp_estimator_worker,
-                args=(
-                    dev,
-                    self._parent_cvd,
-                    self._bed_cache_mb,
-                    self._packed_payload,
-                    self._task_q,
-                    self._result_q,
-                ),
-            )
-            p.start()
-            self._procs.append(p)
+        thread_vars = (
+            "OPENBLAS_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "NUMBA_NUM_THREADS",
+        )
+        prev_env = {k: os.environ.get(k) for k in thread_vars}
+        try:
+            for k in thread_vars:
+                os.environ[k] = str(self._worker_n_jobs)
+            for dev in self._worker_devices:
+                p = self._ctx.Process(
+                    target=_mp_estimator_worker,
+                    args=(
+                        dev,
+                        self._parent_cvd,
+                        self._bed_cache_mb,
+                        self._worker_n_jobs,
+                        self._packed_payload,
+                        self._task_q,
+                        self._result_q,
+                    ),
+                )
+                p.start()
+                self._procs.append(p)
+        finally:
+            for k, v in prev_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
         return self
 
     def submit(self, unit_idx: int, batch_indices: list[int]) -> None:

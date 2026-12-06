@@ -2,6 +2,7 @@ import contextlib
 import inspect
 import logging
 import os
+import time
 from typing import Any, Dict, Literal
 
 import joblib
@@ -29,9 +30,20 @@ def _cd_blas_limit(model):
 _CUML_FALLBACK_WARNED = False
 
 
+def _instantiate_linear(model_cls, hp: Dict[str, Any]):
+    """Instantiate a linear model, dropping sklearn-only kwargs unsupported by cuML."""
+    if getattr(model_cls, "__module__", "").startswith("cuml"):
+        params = inspect.signature(model_cls.__init__).parameters
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            hp = {k: v for k, v in hp.items() if k in params}
+    return model_cls(**hp)
+
+
 def _import_linear_cls(cls_name: str, backend: str, logger: logging.Logger):
-    """Import a linear estimator class, falling back to sklearn CPU if cuML is unavailable."""
+    """Import a linear estimator class, falling back to sklearn CPU if cuML is unavailable or disabled."""
     global _CUML_FALLBACK_WARNED
+    if os.environ.get("GENOMEN_LINEAR_CPU") == "1":
+        backend = "cpu"
     if backend == "gpu":
         try:
             import cuml
@@ -100,9 +112,9 @@ class WeakEstimator:
                 hp.setdefault("n_jobs", self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = model_cls(**hp)
+                model = _instantiate_linear(model_cls, hp)
             else:
-                model = model_cls(**hp)
+                model = _instantiate_linear(model_cls, hp)
         elif self.cfg.model_name == "linear_l1":
             cls_name = "LogisticRegression" if self.cfg.classification else "Lasso"
             model_cls, using_gpu = _import_linear_cls(cls_name, self.cfg.backend, self._logger)
@@ -116,7 +128,7 @@ class WeakEstimator:
                 hp.setdefault("n_jobs", 1 if solver == "liblinear" else self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = model_cls(solver=solver, **hp)
+                model = _instantiate_linear(model_cls, dict(hp, solver=solver))
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
@@ -131,7 +143,7 @@ class WeakEstimator:
                 else:
                     hp.setdefault("random_state", self.cfg.seed)
                     hp.setdefault("max_iter", 4000)
-                    model = model_cls(**hp)
+                    model = _instantiate_linear(model_cls, hp)
         elif self.cfg.model_name in ("linear_l2", "ridge"):
             cls_name = "LogisticRegression" if self.cfg.classification else "Ridge"
             model_cls, _ = _import_linear_cls(cls_name, self.cfg.backend, self._logger)
@@ -144,14 +156,14 @@ class WeakEstimator:
                 hp.setdefault("n_jobs", self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = model_cls(**hp)
+                model = _instantiate_linear(model_cls, hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
                 hp.setdefault("random_state", self.cfg.seed)
                 hp.setdefault("max_iter", 4000)
-                model = model_cls(**hp)
+                model = _instantiate_linear(model_cls, hp)
         elif self.cfg.model_name == "elasticnet":
             cls_name = "LogisticRegression" if self.cfg.classification else "ElasticNet"
             model_cls, _ = _import_linear_cls(cls_name, self.cfg.backend, self._logger)
@@ -166,17 +178,17 @@ class WeakEstimator:
                 hp.setdefault("n_jobs", self.cfg.n_jobs)
                 hp.setdefault("class_weight", "balanced" if self.cfg.balance_classes else None)
                 hp.setdefault("max_iter", 4000)
-                model = model_cls(**hp)
+                model = _instantiate_linear(model_cls, hp)
             else:
                 if ("C" in hp) and ("alpha" not in hp):
                     hp["alpha"] = 1.0 / hp["C"] if hp["C"] > 0 else 1e-6
                     del hp["C"]
                 hp.setdefault("random_state", self.cfg.seed)
                 hp.setdefault("max_iter", 4000)
-                model = model_cls(**hp)
+                model = _instantiate_linear(model_cls, hp)
         elif self.cfg.model_name == "bayesian":
             model_cls, _ = _import_linear_cls("BayesianRidge", self.cfg.backend, self._logger)
-            model = model_cls(**hp)
+            model = _instantiate_linear(model_cls, hp)
         else:
             raise ValueError(f"Linear model {self.cfg.model_name} is not supported.")
 
@@ -379,11 +391,28 @@ class WeakEstimator:
         if "sample_weight" in fit_signature.parameters and sample_weight is not None:
             fit_params["sample_weight"] = sample_weight
 
-        if self.cfg.backend == "gpu" and self.cfg.model_type == "linear":
-            self.model = self.model.fit(X_train, y_train, **fit_params)
+        t_fit0 = time.perf_counter()
+        is_cuml = type(self.model).__module__.startswith("cuml")
+        if is_cuml:
+            try:
+                self.model = self.model.fit(X_train, y_train, **fit_params)
+            except MemoryError:
+                self._logger.warning(
+                    f"cuML GPU OOM fitting {self.cfg.model_name} on shape {X_train.shape}; "
+                    "retrying on CPU via scikit-learn with single-thread BLAS."
+                )
+                prev_backend = self.cfg.backend
+                self.cfg.backend = "cpu"
+                try:
+                    self._init_linear_model()
+                finally:
+                    self.cfg.backend = prev_backend
+                with _cd_blas_limit(self.model):
+                    self.model.fit(X_train, y_train, **fit_params)
         else:
             with _cd_blas_limit(self.model):
                 self.model.fit(X_train, y_train, **fit_params)
+        self._last_fit_seconds = time.perf_counter() - t_fit0
 
         if self.cfg.save_model:
             self._save_model()
