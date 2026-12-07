@@ -45,10 +45,12 @@ from .geno_aggregator import GenoAggregator
 from .shap_agg import (
     accumulate_weighted_2d,
     active_weights,
+    aggregate_coeffs_1d,
     aggregate_global_shap_arrays,
     aggregate_interactions_fast,
     fast_pair_membership_counts,
     top_k_member_interactions,
+    write_parquets_parallel,
 )
 from .weak_geno_estimator import WeakGenoEstimator, interaction_worker
 
@@ -628,9 +630,10 @@ class GenoEstimator:
             )
         standardization = any(has_scaler)
 
-        estimator_dfs = []
+        estimator_vidxs = []
+        estimator_betas = []
         estimator_intercepts = []
-        for i, estimator in enumerate(linear_estimators):
+        for estimator in linear_estimators:
             beta = estimator.model.coef_
             beta = beta.values.reshape(-1) if hasattr(beta, "values") else beta.reshape(-1)
             beta0 = (
@@ -642,31 +645,36 @@ class GenoEstimator:
                 beta = beta * estimator.scaler.scale_
                 beta0 = beta0 * estimator.scaler.scale_ + estimator.scaler.mean_
 
-            estimator_dfs.append(
-                pd.DataFrame(
-                    {
-                        "variant_idx": estimator.variant_idxs,
-                        "coefficient": beta,
-                        "estimator_idx": i,
-                    }
-                )
-            )
+            estimator_vidxs.append(estimator.variant_idxs)
+            estimator_betas.append(beta)
             estimator_intercepts.append(beta0)
 
-        combined_df = pd.concat(estimator_dfs, ignore_index=False)
-        estimator_df = (
-            combined_df.set_index("variant_idx", drop=True)
-            .groupby(level=0, sort=True)
-            .apply(
-                lambda grp: self.aggregator.aggregate_group(
-                    group=grp,
-                    columns=["coefficient"],
-                    n_estimators=len(linear_estimators),
-                    aggregate_coeffs=True,
-                )
+        w_lin = active_weights(self.aggregator, len(linear_estimators), self.aggregator.filter_mask)
+        if w_lin is not None:
+            estimator_df = aggregate_coeffs_1d(estimator_vidxs, estimator_betas, w_lin)
+        else:
+            combined_df = pd.concat(
+                [
+                    pd.DataFrame(
+                        {"variant_idx": v, "coefficient": b, "estimator_idx": i}
+                    )
+                    for i, (v, b) in enumerate(zip(estimator_vidxs, estimator_betas))
+                ],
+                ignore_index=False,
             )
-            .sort_index()
-        )
+            estimator_df = (
+                combined_df.set_index("variant_idx", drop=True)
+                .groupby(level=0, sort=True)
+                .apply(
+                    lambda grp: self.aggregator.aggregate_group(
+                        group=grp,
+                        columns=["coefficient"],
+                        n_estimators=len(linear_estimators),
+                        aggregate_coeffs=True,
+                    )
+                )
+                .sort_index()
+            )
         estimator_intercept = self.aggregator(estimator_intercepts).item()
 
         if self.cfg.model_config.classification:
@@ -710,21 +718,22 @@ class GenoEstimator:
             df_to_save["effect_weight"] = coef
             df_to_save["effect_type"] = "additive"
 
-        df_to_save.to_parquet(annotation_file_path)
-        if self.interactions is not None:
-            self.interactions.to_parquet(annotation_dir / "interactions.parquet")
-        if self.member_interactions is not None:
-            self.member_interactions.to_parquet(annotation_dir / "member_interactions.parquet")
-        if self.member_variants is not None:
-            self.member_variants.to_parquet(annotation_dir / "member_variants.parquet")
-        if self.decomposition is not None:
-            self.decomposition.to_parquet(annotation_dir / "decomposition.parquet")
-        if self.decomposition_summary is not None:
-            self.decomposition_summary.to_parquet(annotation_dir / "decomposition_summary.parquet")
-        if self.fold_assignment is not None:
-            self.fold_assignment.to_parquet(annotation_dir / "fold_assignment.parquet")
-        if self.oof_predictions is not None:
-            self.oof_predictions.to_parquet(annotation_dir / "oof_predictions.parquet")
+        to_write: list[tuple[pd.DataFrame, Path, bool | None]] = [
+            (df_to_save, annotation_file_path, None)
+        ]
+        for attr, fname in (
+            ("interactions", "interactions.parquet"),
+            ("member_interactions", "member_interactions.parquet"),
+            ("member_variants", "member_variants.parquet"),
+            ("decomposition", "decomposition.parquet"),
+            ("decomposition_summary", "decomposition_summary.parquet"),
+            ("fold_assignment", "fold_assignment.parquet"),
+            ("oof_predictions", "oof_predictions.parquet"),
+        ):
+            frame = getattr(self, attr, None)
+            if frame is not None:
+                to_write.append((frame, annotation_dir / fname, None))
+        write_parquets_parallel(to_write)
 
     def _precompute_marginal_stats(self, train_data: DataSet, chunk_size: int = 3_000) -> pd.Series:
         """Compute marginal `|corr(g, y)|` and `-ln(p)` (`neglogp`) once across `train_data`."""
@@ -2495,6 +2504,7 @@ class GenoEstimator:
         pair_sets: dict | None = None,
         pair_columns: pd.DataFrame | None = None,
         pair_bins: dict | None = None,
+        aggregate_interactions: bool = False,
     ) -> dict | None:
         if sample_idxs is None:
             explain_sample_idxs = np.unique(np.asarray(data_set.phenotype.sample_idxs)).astype(
@@ -2515,6 +2525,7 @@ class GenoEstimator:
             pair_sets=pair_sets,
             pair_columns=pair_columns,
             pair_bins=pair_bins,
+            aggregate_interactions=aggregate_interactions,
         )
 
     def _type_weight_shares(
@@ -2562,19 +2573,39 @@ class GenoEstimator:
         w_linear, w_tree = shares
 
         member_preds = {}
-        prev_vidx = None
-        prev_batch = None
+        panel_groups: dict[tuple[int, bytes], list[tuple[int, WeakGenoEstimator]]] = {}
         for i, m in nontree_pairs:
-            if prev_vidx is None or not np.array_equal(m.variant_idxs, prev_vidx):
-                prev_vidx = m.variant_idxs
-                prev_batch = data_set[explain_sample_idxs, m.variant_idxs]
-            member_preds[i] = np.asarray(
-                self._weak_estimator_predict(m, data_set, data_batch=prev_batch),
-                dtype=float,
-            )
+            v = np.asarray(m.variant_idxs)
+            key = (len(v), v.tobytes())
+            panel_groups.setdefault(key, []).append((i, m))
+        max_chunk_bytes = 512 * 1024 * 1024
+        n_s = len(explain_sample_idxs)
+        for grp in panel_groups.values():
+            vidx = grp[0][1].variant_idxs
+            s_chunk = max(1, min(n_s, max_chunk_bytes // max(1, len(vidx) * 4)))
+            if s_chunk >= n_s:
+                batch = data_set[explain_sample_idxs, vidx]
+                for i, m in grp:
+                    member_preds[i] = np.asarray(
+                        self._weak_estimator_predict(m, data_set, data_batch=batch),
+                        dtype=float,
+                    )
+                del batch
+            else:
+                for i, _ in grp:
+                    member_preds[i] = np.empty(n_s, dtype=float)
+                for start in range(0, n_s, s_chunk):
+                    end = min(n_s, start + s_chunk)
+                    sub_batch = data_set[explain_sample_idxs[start:end], vidx]
+                    for i, m in grp:
+                        member_preds[i][start:end] = np.asarray(
+                            self._weak_estimator_predict(m, data_set, data_batch=sub_batch),
+                            dtype=float,
+                        )
+                    del sub_batch
         linear_pred = np.full(n_rows, np.nan)
+        w_lin_all = active_weights(self.aggregator, n_models, filter_mask)
         if member_preds:
-            w_lin_all = active_weights(self.aggregator, n_models, filter_mask)
             if w_lin_all is not None:
                 lin_num = np.zeros((n_rows, 1), dtype=np.float64)
                 lin_den = np.zeros((n_rows, 1), dtype=np.float64)
@@ -2641,32 +2672,78 @@ class GenoEstimator:
                 + decomposition[f"ensemble_nonadditive_{name}"].to_numpy()
             )
 
-        all_preds = []
-        for i, m in enumerate(self.model):
-            if not kept[i]:
-                all_preds.append(np.zeros(n_rows))
-            elif i in member_preds:
-                all_preds.append(member_preds[i])
-            elif i in tree_frames:
-                tf = tree_frames[i]
-                if isinstance(tf, pd.DataFrame):
-                    all_preds.append(tf["raw_pred"].reindex(decomposition.index).to_numpy())
-                elif np.array_equal(decomposition.index.to_numpy(), explain_sample_idxs):
-                    all_preds.append(tf)
-                else:
-                    all_preds.append(
-                        pd.Series(tf, index=explain_sample_idxs)
+        idx_aligned = np.array_equal(decomposition.index.to_numpy(), explain_sample_idxs)
+        if w_lin_all is not None:
+            geno_num = np.zeros((n_rows, 1), dtype=np.float64)
+            geno_den = np.zeros((n_rows, 1), dtype=np.float64)
+            for i, m in enumerate(self.model):
+                if not kept[i] or float(w_lin_all[i]) == 0.0:
+                    continue
+                if i in member_preds:
+                    p_i = (
+                        member_preds[i]
+                        if idx_aligned
+                        else pd.Series(member_preds[i], index=explain_sample_idxs)
                         .reindex(decomposition.index)
                         .to_numpy()
                     )
-            else:
-                all_preds.append(
-                    np.asarray(
+                elif i in tree_frames:
+                    tf = tree_frames[i]
+                    if isinstance(tf, pd.DataFrame):
+                        p_i = tf["raw_pred"].reindex(decomposition.index).to_numpy()
+                    elif idx_aligned:
+                        p_i = tf
+                    else:
+                        p_i = (
+                            pd.Series(tf, index=explain_sample_idxs)
+                            .reindex(decomposition.index)
+                            .to_numpy()
+                        )
+                else:
+                    p_raw = np.asarray(
                         self._weak_estimator_predict(m, data_set, sample_idxs=explain_sample_idxs),
                         dtype=float,
                     )
+                    p_i = (
+                        p_raw
+                        if idx_aligned
+                        else pd.Series(p_raw, index=explain_sample_idxs)
+                        .reindex(decomposition.index)
+                        .to_numpy()
+                    )
+                accumulate_weighted_2d(
+                    geno_num, geno_den, np.asarray(p_i, dtype=np.float64)[:, None], float(w_lin_all[i])
                 )
-        geno_pred = np.asarray(self.aggregator(all_preds), dtype=float).reshape(-1)
+            geno_pred = (geno_num / np.where(geno_den > 0.0, geno_den, 1.0)).reshape(-1)
+        else:
+            all_preds = []
+            for i, m in enumerate(self.model):
+                if not kept[i]:
+                    all_preds.append(np.zeros(n_rows))
+                elif i in member_preds:
+                    all_preds.append(member_preds[i])
+                elif i in tree_frames:
+                    tf = tree_frames[i]
+                    if isinstance(tf, pd.DataFrame):
+                        all_preds.append(tf["raw_pred"].reindex(decomposition.index).to_numpy())
+                    elif idx_aligned:
+                        all_preds.append(tf)
+                    else:
+                        all_preds.append(
+                            pd.Series(tf, index=explain_sample_idxs)
+                            .reindex(decomposition.index)
+                            .to_numpy()
+                        )
+                else:
+                    all_preds.append(
+                        np.asarray(
+                            self._weak_estimator_predict(
+                                m, data_set, sample_idxs=explain_sample_idxs
+                            ),
+                            dtype=float,
+                        )
+                    )
+            geno_pred = np.asarray(self.aggregator(all_preds), dtype=float).reshape(-1)
         max_abs_err = float(np.nanmax(np.abs(decomposition["ensemble_raw"].to_numpy() - geno_pred)))
         return {
             "w_linear": w_linear,
@@ -2708,6 +2785,7 @@ class GenoEstimator:
         pair_sets: dict | None = None,
         pair_columns: pd.DataFrame | None = None,
         pair_bins: dict | None = None,
+        aggregate_interactions: bool = True,
     ) -> dict | None:
         tree_model_pairs = [
             (i, m) for i, m in enumerate(self.model) if m.cfg.model_name in self.TREE_MODEL_NAMES
@@ -2834,25 +2912,18 @@ class GenoEstimator:
                         continue
                     variant_idxs = model.variant_idxs
                     main_effects = result["diag"]
-                    main_vidxs.append(variant_idxs)
-                    main_diag.append(main_effects)
-                    main_diag_abs.append(result["diag_abs"])
-                    main_est_idxs.append(global_i)
+                    if aggregate_interactions:
+                        main_vidxs.append(variant_idxs)
+                        main_diag.append(main_effects)
+                        main_diag_abs.append(result["diag_abs"])
+                        main_est_idxs.append(global_i)
 
                     rows, cols, vals = result["rows"], result["cols"], result["vals"]
-                    if len(rows) > 0:
+                    if (aggregate_interactions or keep_member_interactions) and len(rows) > 0:
                         vals_abs = result["vals_abs"]
                         vals_rms = result["vals_rms"]
                         vals_abs_carrier = result.get("vals_abs_carrier")
                         n_carriers = result.get("n_carriers")
-                        top_k = int(interaction_top_k or 0)
-                        top_flag = np.zeros(len(vals_abs), dtype=np.float64)
-                        if top_k > 0:
-                            if len(vals_abs) > top_k:
-                                tk = np.argpartition(-vals_abs, top_k)[:top_k]
-                                top_flag[tk] = 1.0
-                            else:
-                                top_flag[:] = 1.0
                         raw_vi = variant_idxs[rows]
                         raw_vj = variant_idxs[cols]
                         vi = np.minimum(raw_vi, raw_vj).astype(np.int64, copy=False)
@@ -2872,45 +2943,56 @@ class GenoEstimator:
                                 )
                             )
 
-                        if use_fast_agg:
-                            keys_m = (vi << 32) | vj
-                            if kept[global_i]:
-                                kept_keys_parts.append(keys_m)
-                                kept_w_parts.append(
-                                    np.full(len(keys_m), float(w_all[global_i]), dtype=np.float64)
-                                )
-                                kept_c0.append(np.asarray(vals, dtype=np.float64))
-                                kept_c1.append(np.asarray(vals_abs, dtype=np.float64))
-                                kept_c2.append(np.asarray(vals_rms, dtype=np.float64))
-                                kept_c3.append(
-                                    np.asarray(vals_abs_carrier, dtype=np.float64)
-                                    if vals_abs_carrier is not None
-                                    else np.full(len(keys_m), np.nan, dtype=np.float64)
-                                )
-                                kept_c4.append(
-                                    np.asarray(n_carriers, dtype=np.float64)
-                                    if n_carriers is not None
-                                    else np.full(len(keys_m), np.nan, dtype=np.float64)
-                                )
-                                kept_flag_parts.append(top_flag)
+                        if aggregate_interactions:
+                            top_k = int(interaction_top_k or 0)
+                            top_flag = np.zeros(len(vals_abs), dtype=np.float64)
+                            if top_k > 0:
+                                if len(vals_abs) > top_k:
+                                    tk = np.argpartition(-vals_abs, top_k)[:top_k]
+                                    top_flag[tk] = 1.0
+                                else:
+                                    top_flag[:] = 1.0
+                            if use_fast_agg:
+                                keys_m = (vi << 32) | vj
+                                if kept[global_i]:
+                                    kept_keys_parts.append(keys_m)
+                                    kept_w_parts.append(
+                                        np.full(
+                                            len(keys_m), float(w_all[global_i]), dtype=np.float64
+                                        )
+                                    )
+                                    kept_c0.append(np.asarray(vals, dtype=np.float64))
+                                    kept_c1.append(np.asarray(vals_abs, dtype=np.float64))
+                                    kept_c2.append(np.asarray(vals_rms, dtype=np.float64))
+                                    kept_c3.append(
+                                        np.asarray(vals_abs_carrier, dtype=np.float64)
+                                        if vals_abs_carrier is not None
+                                        else np.full(len(keys_m), np.nan, dtype=np.float64)
+                                    )
+                                    kept_c4.append(
+                                        np.asarray(n_carriers, dtype=np.float64)
+                                        if n_carriers is not None
+                                        else np.full(len(keys_m), np.nan, dtype=np.float64)
+                                    )
+                                    kept_flag_parts.append(top_flag)
+                                else:
+                                    dropped_keys_parts.append(keys_m)
                             else:
-                                dropped_keys_parts.append(keys_m)
-                        else:
-                            interact_dfs.append(
-                                pd.DataFrame(
-                                    {
-                                        "variant_i": vi,
-                                        "variant_j": vj,
-                                        "interact_values": vals,
-                                        "interact_values_abs": vals_abs,
-                                        "interact_values_rms": vals_rms,
-                                        "interact_values_abs_carrier": vals_abs_carrier,
-                                        "n_joint_carriers": n_carriers,
-                                        "top_flag": top_flag,
-                                        "estimator_idx": global_i,
-                                    }
+                                interact_dfs.append(
+                                    pd.DataFrame(
+                                        {
+                                            "variant_i": vi,
+                                            "variant_j": vj,
+                                            "interact_values": vals,
+                                            "interact_values_abs": vals_abs,
+                                            "interact_values_rms": vals_rms,
+                                            "interact_values_abs_carrier": vals_abs_carrier,
+                                            "n_joint_carriers": n_carriers,
+                                            "top_flag": top_flag,
+                                            "estimator_idx": global_i,
+                                        }
+                                    )
                                 )
-                            )
 
                     summary_rows.append(
                         self._decomposition_summary_row(

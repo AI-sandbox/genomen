@@ -747,3 +747,64 @@ def test_fast_shap_aggregation_matches_reference_exact(monkeypatch):
         np.testing.assert_allclose(df_np[c].to_numpy(), df_nb[c].to_numpy(), atol=1e-12, rtol=1e-12)
     for c in ("chr_i", "pos_i", "snp_i", "chr_j", "pos_j", "snp_j"):
         assert np.array_equal(df_np[c].to_numpy(), df_nb[c].to_numpy())
+
+
+def test_aggregate_coeffs_1d_and_fast_parquet_roundtrip(tmp_path):
+    """aggregate_coeffs_1d must match groupby.apply and fast parallel parquet must round-trip identically."""
+    from genomen.model.configs import AggregatorConfig
+    from genomen.model.geno import shap_agg
+    from genomen.model.geno.geno_aggregator import GenoAggregator
+
+    rng = np.random.default_rng(55)
+    n_est = 12
+    vlist = [np.sort(rng.choice(200, size=60, replace=False)) for _ in range(n_est)]
+    blist = [rng.standard_normal(60) for _ in range(n_est)]
+    blist[0][3] = np.nan
+
+    for strat in ("mean", "type-weighted"):
+        agg = GenoAggregator(
+            classification=False, cfg=AggregatorConfig(agg_strat=strat, filter_strat="none")
+        )
+        agg.member_weights = rng.uniform(0.2, 2.0, size=n_est)
+        agg.calibrate(np.ones(n_est))
+        w = shap_agg.active_weights(agg, n_est, agg.filter_mask)
+        got = shap_agg.aggregate_coeffs_1d(vlist, blist, w)
+        comb = pd.concat(
+            [
+                pd.DataFrame({"variant_idx": v, "coefficient": b, "estimator_idx": i})
+                for i, (v, b) in enumerate(zip(vlist, blist))
+            ]
+        )
+        ref = (
+            comb.set_index("variant_idx")
+            .groupby(level=0, sort=True)
+            .apply(
+                lambda grp: agg.aggregate_group(
+                    group=grp, columns=["coefficient"], n_estimators=n_est, aggregate_coeffs=True
+                ),
+                include_groups=False,
+            )
+            .sort_index()
+        )
+        assert np.array_equal(got.index.to_numpy(), ref.index.to_numpy())
+        np.testing.assert_allclose(
+            got["coefficient"].to_numpy(), ref["coefficient"].to_numpy(), atol=1e-12
+        )
+
+    df_num = pd.DataFrame(
+        rng.standard_normal((1000, 10)).astype(np.float32),
+        index=pd.Index(np.arange(1000), name="sample_idx"),
+        columns=[f"p{i}" for i in range(10)],
+    )
+    df_mix = pd.DataFrame(
+        {
+            "variant_i": np.arange(500, dtype=np.int64),
+            "val": rng.standard_normal(500),
+            "chr_i": [str((i % 22) + 1) for i in range(500)],
+            "snp_i": [f"rs{i}" for i in range(500)],
+        }
+    )
+    p1, p2 = tmp_path / "num.parquet", tmp_path / "mix.parquet"
+    shap_agg.write_parquets_parallel([(df_num, p1, None), (df_mix, p2, False)])
+    pd.testing.assert_frame_equal(pd.read_parquet(p1), df_num)
+    pd.testing.assert_frame_equal(pd.read_parquet(p2), df_mix)

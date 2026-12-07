@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Sequence
 
 import numpy as np
@@ -662,3 +664,71 @@ def aggregate_interactions_fast(
             data[f"snp_{suffix}"] = np.full(len(uv_i), np.nan)
 
     return pd.DataFrame(data)
+
+
+def aggregate_coeffs_1d(
+    variant_idxs_list: Sequence[npt.NDArray],
+    coeffs_list: Sequence[npt.NDArray],
+    w_all: npt.NDArray[np.float64],
+    col_name: str = "coefficient",
+) -> pd.DataFrame:
+    """Vectorized zero-fill weighted average of 1D per-variant coefficients across estimators."""
+    if not variant_idxs_list:
+        return pd.DataFrame(columns=[col_name])
+    u_vidx = np.unique(np.concatenate([np.asarray(v) for v in variant_idxs_list]))
+    out = np.zeros(len(u_vidx), dtype=np.float64)
+    w_norm = w_all / (float(w_all.sum()) or 1.0)
+    prev_v = None
+    prev_pos = None
+    for i, (v, c) in enumerate(zip(variant_idxs_list, coeffs_list)):
+        wi = float(w_norm[i])
+        if wi == 0.0:
+            continue
+        v_arr = np.asarray(v)
+        if prev_v is None or not np.array_equal(v_arr, prev_v):
+            prev_v = v_arr
+            prev_pos = np.searchsorted(u_vidx, v_arr)
+        out[prev_pos] += wi * np.nan_to_num(np.asarray(c, dtype=np.float64), nan=0.0)
+    return pd.DataFrame({col_name: out}, index=pd.Index(u_vidx, name="variant_idx"))
+
+
+def write_parquet_fast(
+    df: pd.DataFrame,
+    path: Path | str,
+    *,
+    index: bool | None = None,
+) -> None:
+    """Write DataFrame to snappy Parquet, restricting dictionary encoding to string/categorical cols."""
+    dict_cols = [
+        str(c)
+        for c in df.columns
+        if pd.api.types.is_object_dtype(df[c].dtype)
+        or pd.api.types.is_string_dtype(df[c].dtype)
+        or isinstance(df[c].dtype, pd.CategoricalDtype)
+    ]
+    df.to_parquet(
+        path,
+        index=index,
+        engine="pyarrow",
+        compression="snappy",
+        use_dictionary=dict_cols if dict_cols else False,
+    )
+
+
+def write_parquets_parallel(
+    items: Sequence[tuple[pd.DataFrame, Path | str, bool | None]],
+    *,
+    max_workers: int = 4,
+) -> None:
+    """Write multiple independent Parquet files concurrently via PyArrow (GIL-releasing)."""
+    if not items:
+        return
+    if len(items) == 1 or max_workers <= 1:
+        for df, path, idx in items:
+            write_parquet_fast(df, path, index=idx)
+        return
+    workers = min(int(max_workers), len(items))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(write_parquet_fast, df, path, index=idx) for df, path, idx in items]
+        for fut in futs:
+            fut.result()

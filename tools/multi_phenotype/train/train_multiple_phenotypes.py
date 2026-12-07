@@ -308,15 +308,24 @@ def run_genomen(
                         sp_preds[[c for c in PRED_COLS if c in sp_preds.columns]], how="left"
                     )
                     dec_df["split"] = sp_name
-                    dec_df.to_parquet(trait_p / f"decomposition_{sp_name}.parquet")
+                    from genomen.model.geno.shap_agg import write_parquets_parallel
+
+                    pq_jobs: list[tuple[pd.DataFrame, Path, bool | None]] = [
+                        (dec_df, trait_p / f"decomposition_{sp_name}.parquet", None)
+                    ]
                     if res["summary"] is not None:
-                        res["summary"].to_parquet(
-                            trait_p / f"decomposition_{sp_name}_summary.parquet"
+                        pq_jobs.append(
+                            (res["summary"], trait_p / f"decomposition_{sp_name}_summary.parquet", None)
                         )
                     if res.get("pair_contributions") is not None:
-                        res["pair_contributions"].to_parquet(
-                            trait_p / f"pair_contributions_{sp_name}.parquet"
+                        pq_jobs.append(
+                            (
+                                res["pair_contributions"],
+                                trait_p / f"pair_contributions_{sp_name}.parquet",
+                                None,
+                            )
                         )
+                    write_parquets_parallel(pq_jobs)
 
         if plot_results and trait_p is not None:
             import importlib

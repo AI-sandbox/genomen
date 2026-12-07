@@ -421,3 +421,69 @@ def test_pool_estimators_ld_requires_min_two_eligible_folds(tmp_path):
     assert int(pooled.iloc[0]["n_est"]) == 2
     assert int(pooled.iloc[0]["n_eligible"]) == 3  # Ests 0, 1, 2 only (Est 3 excluded!)
     assert np.isclose(pooled.iloc[0]["z"], 9.0 / np.sqrt(3.0 + 3.0 * 2.0 * rho_est))
+
+
+def test_vid_numba_matches_python_fallback_exact(tmp_path, monkeypatch):
+    """Numba-accelerated LDTable + vID kernels must match pure-Python fallback across cis-close & multi-fold."""
+    from genomen.data.data_set import ld_r2 as ld_mod
+    from genomen.model.geno import vid as vid_mod
+
+    ld_tbl, ann = _build_synthetic_ld_table(tmp_path)
+    rng = np.random.default_rng(77)
+
+    # 4 estimators x 3 folds covering both trans proxy pairs (0,4)/(1,5) and cis-close pairs (0,1),(2,3),(8,9)
+    mv_rows = []
+    mi_rows = []
+    for e in range(4):
+        for f in range(3):
+            eid = e * 3 + f
+            panel = [0 if (e + f) % 2 == 0 else 1, 2, 3, 4 if f < 2 else 5, 6, 7, 8, 9, 10, 11]
+            for v in panel:
+                mv_rows.append({"estimator_idx": eid, "variant_idx": v})
+            for i_idx in range(len(panel)):
+                for j_idx in range(i_idx + 1, len(panel)):
+                    vi, vj = panel[i_idx], panel[j_idx]
+                    val = float(np.exp(-4.0 + rng.normal(0.0, 0.5)))
+                    if (vi in (0, 1) and vj in (4, 5)) or (vi == 8 and vj == 9):
+                        val *= 15.0
+                    mi_rows.append(
+                        {
+                            "variant_i": vi,
+                            "variant_j": vj,
+                            "interact_values_rms": val,
+                            "estimator_idx": eid,
+                        }
+                    )
+    mv = pd.DataFrame(mv_rows)
+    mi = pd.DataFrame(mi_rows)
+
+    q_vars = np.arange(12, dtype=np.int64)
+    monkeypatch.setattr(ld_mod, "_HAS_NUMBA", True)
+    a1, b1, r1 = ld_tbl.pairs_among(q_vars, 0.1)
+    monkeypatch.setattr(ld_mod, "_HAS_NUMBA", False)
+    a2, b2, r2 = ld_tbl.pairs_among(q_vars, 0.1)
+    monkeypatch.setattr(ld_mod, "_HAS_NUMBA", True)
+    assert np.array_equal(a1, a2) and np.array_equal(b1, b2) and np.array_equal(r1, r2)
+
+    for adj in ("chi2", "chi2_poly"):
+        for mfs in (1, 2):
+            monkeypatch.setattr(vid_mod, "_HAS_NUMBA", True)
+            fast = select_interactions_from_tables(
+                mi, mv, ann, ld_tbl, n_folds=3, n_names=1, adjustment=adj, min_fold_support=mfs
+            )
+            monkeypatch.setattr(vid_mod, "_HAS_NUMBA", False)
+            ref = select_interactions_from_tables(
+                mi, mv, ann, ld_tbl, n_folds=3, n_names=1, adjustment=adj, min_fold_support=mfs
+            )
+            monkeypatch.setattr(vid_mod, "_HAS_NUMBA", True)
+
+            assert np.isclose(fast["summary"]["rho_est"], ref["summary"]["rho_est"], atol=1e-12)
+            pf, pr = fast["pairs_all"], ref["pairs_all"]
+            assert len(pf) == len(pr)
+            for col in ("variant_i", "variant_j", "n_est", "n_eligible", "n_folds", "track", "sig"):
+                assert np.array_equal(pf[col].to_numpy(), pr[col].to_numpy())
+            np.testing.assert_allclose(pf["z"].to_numpy(), pr["z"].to_numpy(), atol=1e-11, rtol=1e-11)
+            cf, cr = fast["pairs_columns"], ref["pairs_columns"]
+            assert np.array_equal(cf["variant_i"].to_numpy(), cr["variant_i"].to_numpy())
+            assert np.array_equal(cf["variant_j"].to_numpy(), cr["variant_j"].to_numpy())
+            assert np.array_equal(cf["n_support"].to_numpy(), cr["n_support"].to_numpy())

@@ -24,6 +24,21 @@ from scipy import special, stats
 from scipy.stats import spearmanr
 
 from ...data.data_set.ld_r2 import LDTable
+from .shap_agg import write_parquet_fast
+from .vid_fast import _HAS_NUMBA, build_sorted_unique_csr
+
+if _HAS_NUMBA:
+    from .vid_fast import (
+        _numba_both_bits,
+        _numba_build_proxy_matches,
+        _numba_cis_disjoint_fix_bits,
+        _numba_clump_pairs,
+        _numba_count_multifold_elig,
+        _numba_extract_exact_tuples,
+        _numba_greedy_group,
+        _numba_popcount_rows,
+        _numba_slot_bitmask_build,
+    )
 
 EPS = 1e-12
 RHO_MIN_POOLED = 500
@@ -266,6 +281,36 @@ def _unified_rho(
     return float(np.clip(prior, 0.0, 0.999)), "prior", counts
 
 
+class _AnnLookup:
+    """Fast sorted-array lookup for `(chr_code, pos)` by `variant_idx` (avoids repeated pandas reindex)."""
+
+    def __init__(self, ann: pd.DataFrame):
+        idx = ann.index.to_numpy(dtype=np.int64)
+        chr_codes, _ = pd.factorize(ann["chr_name"].astype(str), sort=False)
+        pos = ann["chr_position"].to_numpy(dtype=np.int64)
+        if len(idx) > 1 and not np.all(idx[:-1] <= idx[1:]):
+            ord_i = np.argsort(idx, kind="stable")
+            self.idx = idx[ord_i]
+            self.chr_code = chr_codes[ord_i].astype(np.int32)
+            self.pos = pos[ord_i]
+        else:
+            self.idx = idx
+            self.chr_code = chr_codes.astype(np.int32)
+            self.pos = pos
+
+    def lookup(self, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        v_arr = np.asarray(v, dtype=np.int64)
+        n = len(self.idx)
+        if n == 0 or len(v_arr) == 0:
+            return np.full(len(v_arr), -1, dtype=np.int32), np.zeros(len(v_arr), dtype=np.int64)
+        p = np.searchsorted(self.idx, v_arr)
+        p_safe = np.minimum(p, n - 1)
+        ok = (p < n) & (self.idx[p_safe] == v_arr)
+        cc = np.where(ok, self.chr_code[p_safe], np.int32(-1))
+        ps = np.where(ok, self.pos[p_safe], np.int64(0))
+        return cc, ps
+
+
 def _ld_match_units(
     t: pd.DataFrame,
     ld_tbl: LDTable | None,
@@ -273,9 +318,9 @@ def _ld_match_units(
     unit_col: str,
     ld_r2_tag: float = 0.5,
     z_signal: float = 4.0,
+    return_groups: bool = True,
 ) -> dict:
     """Greedy 1-to-1 LD-proxy matching across units (`fold` or `est`) plus correlation inputs."""
-    t = t.reset_index(drop=True)
     n = len(t)
     empty_links = pd.DataFrame(columns=["z_a", "z_b", "vi_a", "vj_a"])
     empty_tuples = pd.DataFrame(columns=["z_a", "z_b"])
@@ -285,6 +330,8 @@ def _ld_match_units(
             "m_rep": np.empty(0, dtype=np.int64),
             "zsum": np.empty(0, dtype=np.float64),
             "groups": [],
+            "g_ptr": np.zeros(1, dtype=np.int64),
+            "g_members": np.empty(0, dtype=np.int64),
             "lo": np.empty(0, dtype=np.int64),
             "hi": np.empty(0, dtype=np.int64),
             "unit": np.empty(0, dtype=np.int64),
@@ -307,6 +354,95 @@ def _ld_match_units(
         vi_ld = np.empty(0, dtype=np.int64)
         vj_ld = np.empty(0, dtype=np.int64)
         r2_ld = np.empty(0, dtype=np.float32)
+
+    sig_mask = z > float(z_signal)
+    signal_snps = (
+        np.unique(np.r_[lo[sig_mask], hi[sig_mask]]).astype(np.int64)
+        if sig_mask.any()
+        else np.empty(0, dtype=np.int64)
+    )
+
+    if _HAS_NUMBA:
+        n_v = len(V)
+        lo_loc = np.searchsorted(V, lo).astype(np.int64, copy=False)
+        hi_loc = np.searchsorted(V, hi).astype(np.int64, copy=False)
+        u_vals, unit_dense = np.unique(unit, return_inverse=True)
+        unit_dense = unit_dense.astype(np.int64, copy=False)
+
+        # Build CSR proxy graph (self-loops + symmetric LD edges)
+        self_nodes = np.arange(n_v, dtype=np.int64)
+        if len(vi_ld) > 0:
+            ai = np.searchsorted(V, vi_ld).astype(np.int64, copy=False)
+            bi = np.searchsorted(V, vj_ld).astype(np.int64, copy=False)
+            p_src = np.r_[self_nodes, ai, bi]
+            p_dst = np.r_[self_nodes, bi, ai]
+            p_r2_raw = np.r_[
+                np.ones(n_v, dtype=np.float32),
+                r2_ld.astype(np.float32, copy=False),
+                r2_ld.astype(np.float32, copy=False),
+            ]
+        else:
+            p_src = self_nodes
+            p_dst = self_nodes
+            p_r2_raw = np.ones(n_v, dtype=np.float32)
+        p_ord = np.argsort(p_src, kind="stable")
+        p_src = p_src[p_ord]
+        p_dst = p_dst[p_ord]
+        p_r2 = p_r2_raw[p_ord]
+        p_ptr = np.r_[0, np.cumsum(np.bincount(p_src, minlength=n_v))].astype(np.int64, copy=False)
+
+        # Build sorted CSR of input rows keyed by (lo_loc << 32) | hi_loc
+        pair_keys = (lo_loc << np.int64(32)) | hi_loc
+        pk_ord = np.argsort(pair_keys, kind="stable")
+        pk_sorted = pair_keys[pk_ord]
+        pk_rids = pk_ord.astype(np.int64, copy=False)
+        is_new = np.empty(n, dtype=np.bool_)
+        is_new[0] = True
+        if n > 1:
+            is_new[1:] = pk_sorted[1:] != pk_sorted[:-1]
+        starts_pk = np.flatnonzero(is_new)
+        pk_keys = pk_sorted[starts_pk]
+        pk_ptr = np.r_[starts_pk, np.int64(n)].astype(np.int64, copy=False)
+
+        m_ptr, m_u2, m_r2, lk_r1, lk_r2 = _numba_build_proxy_matches(
+            lo_loc, hi_loc, unit_dense, z, p_ptr, p_dst, p_r2, pk_keys, pk_ptr, pk_rids
+        )
+        links = (
+            pd.DataFrame(
+                {"z_a": z[lk_r1], "z_b": z[lk_r2], "vi_a": lo[lk_r1], "vj_a": hi[lk_r1]}
+            )
+            if len(lk_r1) > 0
+            else empty_links
+        )
+
+        ta, tb = _numba_extract_exact_tuples(pk_ptr, pk_rids, unit, z)
+        tup = pd.DataFrame({"z_a": ta, "z_b": tb}) if len(ta) > 0 else empty_tuples
+
+        order = np.argsort(-z, kind="stable").astype(np.int64, copy=False)
+        anchors, m_rep, zsum, g_ptr, g_members = _numba_greedy_group(
+            order, unit_dense, len(u_vals), z, m_ptr, m_u2, m_r2
+        )
+        groups = (
+            [g_members[g_ptr[i] : g_ptr[i + 1]].tolist() for i in range(len(anchors))]
+            if return_groups
+            else []
+        )
+        return {
+            "anchors": anchors,
+            "m_rep": m_rep,
+            "zsum": zsum,
+            "groups": groups,
+            "g_ptr": g_ptr,
+            "g_members": g_members,
+            "lo": lo,
+            "hi": hi,
+            "unit": unit,
+            "z": z,
+            "links": links,
+            "tuples": tup,
+            "signal_snps": signal_snps,
+            "n_proxy_pairs": int(len(vi_ld)),
+        }
 
     P = pd.DataFrame(
         {
@@ -369,13 +505,6 @@ def _ld_match_units(
     else:
         tup = empty_tuples
 
-    sig_mask = z > float(z_signal)
-    signal_snps = (
-        np.unique(np.r_[lo[sig_mask], hi[sig_mask]]).astype(np.int64)
-        if sig_mask.any()
-        else np.empty(0, dtype=np.int64)
-    )
-
     used = np.zeros(n, dtype=bool)
     has = np.zeros(n, dtype=bool)
     m_rid = M["rid"].to_numpy(np.int64)
@@ -406,11 +535,19 @@ def _ld_match_units(
     anchors = np.array([g[0] for g in groups], dtype=np.int64)
     m_rep = np.array([len(g) for g in groups], dtype=np.int64)
     zsum = np.array([z[g].sum() for g in groups], dtype=np.float64)
+    g_ptr = np.r_[0, np.cumsum(m_rep)].astype(np.int64)
+    g_members = (
+        np.concatenate([np.asarray(g, dtype=np.int64) for g in groups])
+        if groups
+        else np.empty(0, dtype=np.int64)
+    )
     return {
         "anchors": anchors,
         "m_rep": m_rep,
         "zsum": zsum,
         "groups": groups,
+        "g_ptr": g_ptr,
+        "g_members": g_members,
         "lo": lo,
         "hi": hi,
         "unit": unit,
@@ -432,29 +569,40 @@ def _slot_eligibility_bitmask(
     *,
     ld_r2_tag: float,
     ann: pd.DataFrame,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
     """Build exact LD-proxy eligibility bitmasks over `n_slots` units (`folds` or `(est, fold)`)."""
     U = np.unique(np.r_[var_ids, anchor_vi.astype(np.int64), anchor_vj.astype(np.int64)])
     n_U = len(U)
     n_words = max((n_slots + 63) // 64, 1)
 
-    mv_u = np.searchsorted(U, var_ids)
-    word_idx = slot_ids >> 6
-    bit_mask = np.uint64(1) << (slot_ids & 63).astype(np.uint64)
+    mv_u = np.searchsorted(U, var_ids).astype(np.int64, copy=False)
+    slot_i64 = np.asarray(slot_ids, dtype=np.int64)
 
+    if ld_tbl is not None and n_U > 1:
+        vi_ld, vj_ld, _ = ld_tbl.pairs_among(U, ld_r2_tag)
+        ai = np.searchsorted(U, vi_ld).astype(np.int64, copy=False)
+        bi = np.searchsorted(U, vj_ld).astype(np.int64, copy=False)
+    else:
+        ai = np.empty(0, dtype=np.int64)
+        bi = np.empty(0, dtype=np.int64)
+
+    ui = np.searchsorted(U, anchor_vi.astype(np.int64)).astype(np.int64, copy=False)
+    uj = np.searchsorted(U, anchor_vj.astype(np.int64)).astype(np.int64, copy=False)
+
+    if _HAS_NUMBA:
+        bits_exact, bits_tag = _numba_slot_bitmask_build(mv_u, slot_i64, ai, bi, n_U, n_words)
+        both_bits = _numba_both_bits(bits_tag, ui, uj)
+        return both_bits, bits_exact, ui, uj, ai, bi, mv_u, U
+
+    word_idx = slot_i64 >> 6
+    bit_mask = np.uint64(1) << (slot_i64 & 63).astype(np.uint64)
     bits_exact = np.zeros((n_U, n_words), dtype=np.uint64)
     for w in range(n_words):
         m = word_idx == w
         if m.any():
             np.bitwise_or.at(bits_exact[:, w], mv_u[m], bit_mask[m])
-
-    if ld_tbl is not None and n_U > 1:
-        vi_ld, vj_ld, _ = ld_tbl.pairs_among(U, ld_r2_tag)
-        ai = np.searchsorted(U, vi_ld)
-        bi = np.searchsorted(U, vj_ld)
-    else:
-        ai = np.empty(0, dtype=np.int64)
-        bi = np.empty(0, dtype=np.int64)
 
     bits_tag = bits_exact.copy()
     if len(ai) > 0:
@@ -462,10 +610,8 @@ def _slot_eligibility_bitmask(
             np.bitwise_or.at(bits_tag[:, w], ai, bits_exact[bi, w])
             np.bitwise_or.at(bits_tag[:, w], bi, bits_exact[ai, w])
 
-    ui = np.searchsorted(U, anchor_vi.astype(np.int64))
-    uj = np.searchsorted(U, anchor_vj.astype(np.int64))
     both_bits = bits_tag[ui] & bits_tag[uj]
-    return both_bits, ui, uj, ai, bi, mv_u, U
+    return both_bits, bits_exact, ui, uj, ai, bi, mv_u, U
 
 
 def _cis_close_rows(
@@ -473,9 +619,14 @@ def _cis_close_rows(
     anchor_vj: np.ndarray,
     ld_tbl: LDTable | None,
     ann: pd.DataFrame,
+    ann_lookup: _AnnLookup | None = None,
 ) -> np.ndarray:
     meta = getattr(ld_tbl, "meta", None) or {}
     window_bp = int(float(meta.get("window_kb", 1000.0)) * 1000.0)
+    if ann_lookup is not None:
+        ci, pi = ann_lookup.lookup(anchor_vi)
+        cj, pj = ann_lookup.lookup(anchor_vj)
+        return np.flatnonzero((ci >= 0) & (ci == cj) & (np.abs(pi - pj) <= 2 * window_bp))
     chrom = ann["chr_name"].astype(str)
     pos = ann["chr_position"].astype(np.int64)
     ci = chrom.reindex(anchor_vi).to_numpy()
@@ -495,6 +646,7 @@ def _fold_eligibility_counts(
     n_folds: int,
     ld_r2_tag: float,
     ann: pd.DataFrame,
+    ann_lookup: _AnnLookup | None = None,
 ) -> np.ndarray:
     """Count panel-eligible folds `E_ij^(b) in [1, n_folds]` for one estimator."""
     K = max(int(n_folds), 1)
@@ -503,7 +655,7 @@ def _fold_eligibility_counts(
     if K <= 1 or len(mv_fold) == 0:
         return np.ones(len(anchor_vi), dtype=np.int64)
 
-    both_bits, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
+    both_bits, bits_exact, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
         anchor_vi,
         anchor_vj,
         mv_fold.astype(np.int64),
@@ -513,18 +665,22 @@ def _fold_eligibility_counts(
         ld_r2_tag=ld_r2_tag,
         ann=ann,
     )
+    cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann, ann_lookup=ann_lookup)
+    if _HAS_NUMBA:
+        if len(cis_close) > 0 and len(ai) > 0:
+            ptr, dst = build_sorted_unique_csr(len(U), ai, bi, include_self=True)
+            _numba_cis_disjoint_fix_bits(
+                both_bits, bits_exact, cis_close.astype(np.int64), ui, uj, ptr, dst
+            )
+        counts = _numba_popcount_rows(both_bits)
+        return np.maximum(counts, 1)
+
     counts = np.zeros(len(anchor_vi), dtype=np.int64)
     for w in range(both_bits.shape[1]):
         counts += np.bitwise_count(both_bits[:, w]).astype(np.int64)
 
-    cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann)
     if len(cis_close) > 0 and len(ai) > 0:
-        n_U = len(U)
-        src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
-        dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
-        ord_s = np.argsort(src, kind="mergesort")
-        src, dst = src[ord_s], dst[ord_s]
-        ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
+        ptr, dst = build_sorted_unique_csr(len(U), ai, bi, include_self=True)
         panel_sets = [set(mv_u[mv_fold == f].tolist()) for f in range(K)]
         for idx_row in cis_close:
             u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
@@ -559,6 +715,7 @@ def _panel_eligibility_counts(
     ld_r2_tag: float,
     ann: pd.DataFrame,
     min_eligible_folds: int = 1,
+    ann_lookup: _AnnLookup | None = None,
 ) -> tuple[np.ndarray, int]:
     """Compute `E_ij`: count of logical estimators with >= `min_eligible_folds` panel-eligible folds.
 
@@ -584,7 +741,7 @@ def _panel_eligibility_counts(
     est_slot = np.searchsorted(ests, mv_est)
 
     if req <= 1 or K == 1:
-        both_bits, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
+        both_bits, bits_exact, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
             anchor_vi,
             anchor_vj,
             est_slot,
@@ -594,18 +751,22 @@ def _panel_eligibility_counts(
             ld_r2_tag=ld_r2_tag,
             ann=ann,
         )
+        cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann, ann_lookup=ann_lookup)
+        if _HAS_NUMBA:
+            if len(cis_close) > 0 and len(ai) > 0:
+                ptr, dst = build_sorted_unique_csr(len(U), ai, bi, include_self=True)
+                _numba_cis_disjoint_fix_bits(
+                    both_bits, bits_exact, cis_close.astype(np.int64), ui, uj, ptr, dst
+                )
+            counts = _numba_popcount_rows(both_bits)
+            return np.maximum(counts, 1), E
+
         counts = np.zeros(len(anchor_vi), dtype=np.int64)
         for w in range(both_bits.shape[1]):
             counts += np.bitwise_count(both_bits[:, w]).astype(np.int64)
 
-        cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann)
         if len(cis_close) > 0 and len(ai) > 0:
-            n_U = len(U)
-            src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
-            dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
-            ord_s = np.argsort(src, kind="mergesort")
-            src, dst = src[ord_s], dst[ord_s]
-            ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
+            ptr, dst = build_sorted_unique_csr(len(U), ai, bi, include_self=True)
             panel_sets = [set(mv_u[est_slot == e].tolist()) for e in range(E)]
             for idx_row in cis_close:
                 u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
@@ -631,7 +792,7 @@ def _panel_eligibility_counts(
     # Multi-fold eligibility (req >= 2): slot = est_slot * K + fold_id
     n_slots = E * K
     fold_slot = est_slot * K + mv_fold
-    both_bits, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
+    both_bits, bits_exact, ui, uj, ai, bi, mv_u, U = _slot_eligibility_bitmask(
         anchor_vi,
         anchor_vj,
         fold_slot,
@@ -641,6 +802,16 @@ def _panel_eligibility_counts(
         ld_r2_tag=ld_r2_tag,
         ann=ann,
     )
+    cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann, ann_lookup=ann_lookup)
+    if _HAS_NUMBA:
+        if len(cis_close) > 0 and len(ai) > 0:
+            ptr, dst = build_sorted_unique_csr(len(U), ai, bi, include_self=True)
+            _numba_cis_disjoint_fix_bits(
+                both_bits, bits_exact, cis_close.astype(np.int64), ui, uj, ptr, dst
+            )
+        counts = _numba_count_multifold_elig(both_bits, E, K, req)
+        return np.maximum(counts, 1), E
+
     counts = np.zeros(len(anchor_vi), dtype=np.int64)
     for e in range(E):
         hits = np.zeros(len(anchor_vi), dtype=np.int64)
@@ -652,14 +823,8 @@ def _panel_eligibility_counts(
             )
         counts += (hits >= req).astype(np.int64)
 
-    cis_close = _cis_close_rows(anchor_vi, anchor_vj, ld_tbl, ann)
     if len(cis_close) > 0 and len(ai) > 0:
-        n_U = len(U)
-        src = np.r_[np.arange(n_U, dtype=np.int64), ai, bi]
-        dst = np.r_[np.arange(n_U, dtype=np.int64), bi, ai]
-        ord_s = np.argsort(src, kind="mergesort")
-        src, dst = src[ord_s], dst[ord_s]
-        ptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_U))]
+        ptr, dst = build_sorted_unique_csr(len(U), ai, bi, include_self=True)
         panel_sets = [set(mv_u[fold_slot == s].tolist()) for s in range(n_slots)]
         for idx_row in cis_close:
             u_a, u_b = int(ui[idx_row]), int(uj[idx_row])
@@ -745,14 +910,121 @@ def fold_combine_strube(
         info = {"rho_fold": 0.0, "rho_method_used": "empty", "min_fold_support": int(min_req)}
         return (empty, {}, info) if return_info else (empty, {})
 
-    fold_frames = []
-    for (est_id, fold_id), grp in work.groupby(["est", "fold"], sort=True):
-        agg = grp.groupby(["variant_i", "variant_j"], as_index=False)["stat"].mean()
-        adj = adjust_fn(agg, chi2, stat_col="stat")
-        fold_frames.append(
-            adj[["variant_i", "variant_j", "z"]].assign(est=int(est_id), fold=int(fold_id))
-        )
-    fz = pd.concat(fold_frames, ignore_index=True)
+    # Vectorized per-(est, fold) pair deduplication + chi2 residualization (replaces nested pandas groupbys)
+    w_est = work["est"].to_numpy(dtype=np.int64)
+    w_fold = work["fold"].to_numpy(dtype=np.int64)
+    w_vi = work["variant_i"].to_numpy(dtype=np.int64)
+    w_vj = work["variant_j"].to_numpy(dtype=np.int64)
+    w_stat = work["stat"].to_numpy(dtype=np.float64)
+
+    ef_key = w_est * np.int64(K) + w_fold
+    pair_key = (w_vi << np.int64(32)) | w_vj
+    ord_all = np.lexsort((pair_key, ef_key))
+    ef_s = ef_key[ord_all]
+    pk_s = pair_key[ord_all]
+    vi_s = w_vi[ord_all]
+    vj_s = w_vj[ord_all]
+    est_s = w_est[ord_all]
+    fold_s = w_fold[ord_all]
+    stat_s = w_stat[ord_all]
+
+    # Collapse duplicate (est, fold, variant_i, variant_j) by arithmetic mean
+    n_tot = len(ord_all)
+    is_new_pair = np.empty(n_tot, dtype=np.bool_)
+    is_new_pair[0] = True
+    if n_tot > 1:
+        is_new_pair[1:] = (ef_s[1:] != ef_s[:-1]) | (pk_s[1:] != pk_s[:-1])
+    if is_new_pair.all():
+        u_vi, u_vj, u_est, u_fold, u_ef, u_stat = vi_s, vj_s, est_s, fold_s, ef_s, stat_s
+    else:
+        p_starts = np.flatnonzero(is_new_pair)
+        p_cnts = np.diff(np.r_[p_starts, n_tot])
+        u_stat = np.add.reduceat(stat_s, p_starts) / p_cnts
+        u_vi = vi_s[p_starts]
+        u_vj = vj_s[p_starts]
+        u_est = est_s[p_starts]
+        u_fold = fold_s[p_starts]
+        u_ef = ef_s[p_starts]
+
+    # Pre-index chi2 once for O(log V) array lookups across all (est, fold) slices
+    chi2_idx = chi2.index.to_numpy(dtype=np.int64)
+    chi2_vals = chi2.to_numpy(dtype=np.float64)
+    if len(chi2_idx) > 1 and not np.all(chi2_idx[:-1] <= chi2_idx[1:]):
+        c_ord = np.argsort(chi2_idx, kind="stable")
+        chi2_idx = chi2_idx[c_ord]
+        chi2_vals = chi2_vals[c_ord]
+    n_c2 = len(chi2_idx)
+    if n_c2 > 0:
+        pi_c = np.searchsorted(chi2_idx, u_vi)
+        pj_c = np.searchsorted(chi2_idx, u_vj)
+        pi_s = np.minimum(pi_c, n_c2 - 1)
+        pj_s = np.minimum(pj_c, n_c2 - 1)
+        ci_all = np.where((pi_c < n_c2) & (chi2_idx[pi_s] == u_vi), chi2_vals[pi_s], 0.0)
+        cj_all = np.where((pj_c < n_c2) & (chi2_idx[pj_s] == u_vj), chi2_vals[pj_s], 0.0)
+        ci_all = np.where(np.isfinite(ci_all), ci_all, 0.0)
+        cj_all = np.where(np.isfinite(cj_all), cj_all, 0.0)
+    else:
+        ci_all = np.zeros(len(u_vi), dtype=np.float64)
+        cj_all = np.zeros(len(u_vj), dtype=np.float64)
+
+    n_u = len(u_ef)
+    ef_new = np.empty(n_u, dtype=np.bool_)
+    ef_new[0] = True
+    if n_u > 1:
+        ef_new[1:] = u_ef[1:] != u_ef[:-1]
+    ef_bounds = np.r_[np.flatnonzero(ef_new), n_u]
+
+    z_all = np.full(n_u, np.nan, dtype=np.float64)
+    y_all = np.log(u_stat + EPS)
+    if adjustment == "chi2":
+        lchi_all = np.log(ci_all + 1.0) + np.log(cj_all + 1.0)
+        for g_i in range(len(ef_bounds) - 1):
+            st, en = int(ef_bounds[g_i]), int(ef_bounds[g_i + 1])
+            yg = y_all[st:en]
+            xg = lchi_all[st:en]
+            good = np.isfinite(yg) & np.isfinite(xg)
+            n_good = int(good.sum())
+            if n_good == 0:
+                continue
+            if n_good >= 3:
+                coef = _ols_with_intercept(xg[good].reshape(-1, 1), yg[good])
+                res_g = yg[good] - (coef[0] + coef[1] * xg[good])
+            else:
+                res_g = yg[good] - float(np.nanmean(yg[good]))
+            z_g = np.full(en - st, np.nan, dtype=np.float64)
+            z_g[good] = _robust_z(res_g)
+            z_all[st:en] = z_g
+    else:
+        lmin_all = np.log(np.minimum(ci_all, cj_all) + 1.0)
+        lmax_all = np.log(np.maximum(ci_all, cj_all) + 1.0)
+        for g_i in range(len(ef_bounds) - 1):
+            st, en = int(ef_bounds[g_i]), int(ef_bounds[g_i + 1])
+            yg = y_all[st:en]
+            lmin = lmin_all[st:en]
+            lmax = lmax_all[st:en]
+            a = (lmin - np.nanmean(lmin)) / (np.nanstd(lmin) + 1e-9)
+            b = (lmax - np.nanmean(lmax)) / (np.nanstd(lmax) + 1e-9)
+            X_full = np.column_stack([a, a * a, a * a * a, b, b * b, b * b * b, a * b])
+            good = np.isfinite(yg) & np.isfinite(X_full).all(axis=1)
+            n_good = int(good.sum())
+            if n_good == 0:
+                continue
+            if n_good >= 16:
+                coef = _ols_with_intercept(X_full[good], yg[good])
+                res_g = yg[good] - (coef[0] + X_full[good] @ coef[1:])
+            elif n_good >= 6:
+                X_lin = np.column_stack([a, b])
+                coef = _ols_with_intercept(X_lin[good], yg[good])
+                res_g = yg[good] - (coef[0] + X_lin[good] @ coef[1:])
+            else:
+                res_g = yg[good] - float(np.nanmean(yg[good]))
+            z_g = np.full(en - st, np.nan, dtype=np.float64)
+            z_g[good] = _robust_z(res_g)
+            z_all[st:en] = z_g
+
+    fz = pd.DataFrame(
+        {"variant_i": u_vi, "variant_j": u_vj, "z": z_all, "est": u_est, "fold": u_fold}
+    )
 
     if K == 1:
         parts = []
@@ -771,17 +1043,28 @@ def fold_combine_strube(
         return (out, rho_fold, info) if return_info else (out, rho_fold)
 
     mv_by_est: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    all_vars_parts = [u_vi, u_vj]
     if member_variants is not None and len(member_variants) > 0:
         mv_rounds = member_variants["estimator_idx"].to_numpy(dtype=np.int64) // n_names
         mv_est = mv_rounds // K
         mv_fold = mv_rounds % K
         mv_var = member_variants["variant_idx"].to_numpy(dtype=np.int64)
-        mv_df = pd.DataFrame({"est": mv_est, "fold": mv_fold, "v": mv_var})
-        for e_id, g_df in mv_df.groupby("est", sort=False):
-            mv_by_est[int(e_id)] = (
-                g_df["fold"].to_numpy(dtype=np.int64),
-                g_df["v"].to_numpy(dtype=np.int64),
-            )
+        all_vars_parts.append(mv_var)
+        mv_ord = np.argsort(mv_est, kind="stable")
+        mv_est_s = mv_est[mv_ord]
+        mv_fold_s = mv_fold[mv_ord]
+        mv_var_s = mv_var[mv_ord]
+        uniq_e, e_starts, e_cnts = np.unique(mv_est_s, return_index=True, return_counts=True)
+        for e_id, st_e, cnt_e in zip(uniq_e.tolist(), e_starts.tolist(), e_cnts.tolist()):
+            mv_by_est[int(e_id)] = (mv_fold_s[st_e : st_e + cnt_e], mv_var_s[st_e : st_e + cnt_e])
+
+    # Pre-filter LD table ONCE for the union of all ensemble variants (avoids 2*E full-genome scans!)
+    ld_work = (
+        ld_tbl.subset(np.unique(np.concatenate(all_vars_parts)), ld_r2_tag)
+        if (ld_tbl is not None and hasattr(ld_tbl, "subset"))
+        else ld_tbl
+    )
+    ann_lookup = _AnnLookup(ann)
 
     staged = []
     all_links = []
@@ -789,7 +1072,9 @@ def fold_combine_strube(
     all_signals = []
     for est_id, fz_e in fz.groupby("est", sort=True):
         est_int = int(est_id)
-        res = _ld_match_units(fz_e, ld_tbl, unit_col="fold", ld_r2_tag=ld_r2_tag)
+        res = _ld_match_units(
+            fz_e, ld_work, unit_col="fold", ld_r2_tag=ld_r2_tag, return_groups=False
+        )
         if len(res["links"]) > 0:
             all_links.append(res["links"])
         if len(res["tuples"]) > 0:
@@ -845,10 +1130,11 @@ def fold_combine_strube(
                 anchor_vj,
                 mv_f,
                 mv_v,
-                ld_tbl,
+                ld_work,
                 n_folds=K,
                 ld_r2_tag=ld_r2_tag,
                 ann=ann,
+                ann_lookup=ann_lookup,
             )
             e_denom = np.maximum(e_elig, m_rep)
         else:
@@ -903,7 +1189,17 @@ def pool_estimators_ld(
     if t.empty:
         return t.copy(), 0.0, {"rho_est": 0.0, "n_groups": 0}
 
-    res = _ld_match_units(t, ld_tbl, unit_col="est", ld_r2_tag=ld_r2_tag)
+    all_v = np.unique(
+        np.r_[
+            t["variant_i"].to_numpy(np.int64),
+            t["variant_j"].to_numpy(np.int64),
+            member_variants["variant_idx"].to_numpy(np.int64),
+        ]
+    )
+    ld_work = ld_tbl.subset(all_v, ld_r2_tag) if hasattr(ld_tbl, "subset") else ld_tbl
+    ann_lookup = _AnnLookup(ann)
+
+    res = _ld_match_units(t, ld_work, unit_col="est", ld_r2_tag=ld_r2_tag, return_groups=False)
     chrom = ann["chr_name"].astype(str)
     pos = ann["chr_position"].astype(np.int64)
     rho_est, rho_method_used, rho_counts = _unified_rho(
@@ -922,7 +1218,8 @@ def pool_estimators_ld(
     hi = res["hi"]
     est = res["unit"]
     z = res["z"]
-    groups = res["groups"]
+    g_ptr = res["g_ptr"]
+    g_members = res["g_members"]
 
     anchor_vi = lo[anchors]
     anchor_vj = hi[anchors]
@@ -931,12 +1228,13 @@ def pool_estimators_ld(
         anchor_vi,
         anchor_vj,
         member_variants,
-        ld_tbl,
+        ld_work,
         n_folds=n_folds,
         n_names=n_names,
         ld_r2_tag=ld_r2_tag,
         ann=ann,
         min_eligible_folds=min_elig_folds,
+        ann_lookup=ann_lookup,
     )
     e_denom = np.maximum(e_elig, m_rep)
     denom = np.sqrt(e_denom + e_denom * (e_denom - 1) * rho_est)
@@ -955,10 +1253,14 @@ def pool_estimators_ld(
     out["members"] = ""
     idx_multi = np.flatnonzero(multi)
     if len(idx_multi) > 0:
-        out.loc[idx_multi, "ests"] = [",".join(str(est[x]) for x in groups[q]) for q in idx_multi]
-        out.loc[idx_multi, "members"] = [
-            ";".join(f"{est[x]}:{lo[x]}-{hi[x]}" for x in groups[q]) for q in idx_multi
-        ]
+        ests_str = []
+        members_str = []
+        for q in idx_multi.tolist():
+            grp = g_members[g_ptr[q] : g_ptr[q + 1]]
+            ests_str.append(",".join(str(int(est[x])) for x in grp))
+            members_str.append(";".join(f"{int(est[x])}:{int(lo[x])}-{int(hi[x])}" for x in grp))
+        out.loc[idx_multi, "ests"] = ests_str
+        out.loc[idx_multi, "members"] = members_str
 
     info = {
         "ld_r2_tag": float(ld_r2_tag),
@@ -968,7 +1270,7 @@ def pool_estimators_ld(
         "rho_est": float(rho_est),
         "rho_counts": rho_counts,
         "n_tests_in": int(len(t)),
-        "n_groups": int(len(groups)),
+        "n_groups": int(len(anchors)),
         "n_multi_est": int(multi.sum()),
         "n_proxy_pairs": int(res["n_proxy_pairs"]),
     }
@@ -987,9 +1289,40 @@ def clump_pairs_ld(
         return tbl.assign(n_support=pd.Series(dtype=np.int64))
 
     ordered = tbl.sort_values("z", ascending=False, kind="stable").reset_index(drop=True)
-    V = np.unique(
-        np.r_[ordered["variant_i"].to_numpy(np.int64), ordered["variant_j"].to_numpy(np.int64)]
-    )
+    vi_arr = ordered["variant_i"].to_numpy(np.int64)
+    vj_arr = ordered["variant_j"].to_numpy(np.int64)
+    V = np.unique(np.r_[vi_arr, vj_arr])
+    h_bp = float(clump_kb) * 1000.0
+
+    if _HAS_NUMBA:
+        if clump_r2 > 0.0 and len(V) > 1:
+            a_ld, b_ld, _ = ld_tbl.pairs_among(V, clump_r2)
+            ai = np.searchsorted(V, a_ld).astype(np.int64, copy=False)
+            bi = np.searchsorted(V, b_ld).astype(np.int64, copy=False)
+            adj_ptr, adj_dst = build_sorted_unique_csr(len(V), ai, bi, include_self=False)
+        else:
+            adj_ptr = np.zeros(len(V) + 1, dtype=np.int64)
+            adj_dst = np.empty(0, dtype=np.int64)
+
+        vi_loc = np.searchsorted(V, vi_arr).astype(np.int64, copy=False)
+        vj_loc = np.searchsorted(V, vj_arr).astype(np.int64, copy=False)
+        all_chrs = pd.concat(
+            [ordered["chr_i"].astype(str), ordered["chr_j"].astype(str)], ignore_index=True
+        )
+        chr_codes, _ = pd.factorize(all_chrs, sort=False)
+        n_ord = len(ordered)
+        ci_arr = chr_codes[:n_ord].astype(np.int32, copy=False)
+        cj_arr = chr_codes[n_ord:].astype(np.int32, copy=False)
+        pi_arr = ordered["pos_i"].to_numpy(np.int64)
+        pj_arr = ordered["pos_j"].to_numpy(np.int64)
+
+        kept_rows, absorbed = _numba_clump_pairs(
+            vi_loc, vj_loc, ci_arr, cj_arr, pi_arr, pj_arr, adj_ptr, adj_dst, h_bp
+        )
+        out = ordered.iloc[kept_rows].reset_index(drop=True).copy()
+        out["n_support"] = absorbed
+        return out
+
     adj: dict[int, set[int]] = {int(v): {int(v)} for v in V}
     if clump_r2 > 0.0 and len(V) > 1:
         a_ld, b_ld, _ = ld_tbl.pairs_among(V, clump_r2)
@@ -997,27 +1330,23 @@ def clump_pairs_ld(
             adj[int(u)].add(int(v))
             adj[int(v)].add(int(u))
 
-    h_bp = float(clump_kb) * 1000.0
-
     def _same_locus(v1: int, c1: str, p1: int, v2: int, c2: str, p2: int) -> bool:
         if v2 in adj.get(v1, ()):
             return True
         return h_bp > 0.0 and c1 == c2 and abs(p1 - p2) <= h_bp
 
-    kept_rows = []
+    kept_rows_py = []
     kept_meta: list[tuple[int, str, int, int, str, int]] = []
-    absorbed: list[int] = []
+    absorbed_py: list[int] = []
 
-    vi_arr = ordered["variant_i"].to_numpy(np.int64)
-    vj_arr = ordered["variant_j"].to_numpy(np.int64)
-    ci_arr = ordered["chr_i"].astype(str).to_numpy()
-    cj_arr = ordered["chr_j"].astype(str).to_numpy()
+    ci_s = ordered["chr_i"].astype(str).to_numpy()
+    cj_s = ordered["chr_j"].astype(str).to_numpy()
     pi_arr = ordered["pos_i"].to_numpy(np.int64)
     pj_arr = ordered["pos_j"].to_numpy(np.int64)
 
     for idx in range(len(ordered)):
-        vi, ci, pi = int(vi_arr[idx]), str(ci_arr[idx]), int(pi_arr[idx])
-        vj, cj, pj = int(vj_arr[idx]), str(cj_arr[idx]), int(pj_arr[idx])
+        vi, ci, pi = int(vi_arr[idx]), str(ci_s[idx]), int(pi_arr[idx])
+        vj, cj, pj = int(vj_arr[idx]), str(cj_s[idx]), int(pj_arr[idx])
         hit = None
         for k, (qvi, qci, qpi, qvj, qcj, qpj) in enumerate(kept_meta):
             if (
@@ -1028,14 +1357,14 @@ def clump_pairs_ld(
                 hit = k
                 break
         if hit is None:
-            kept_rows.append(idx)
+            kept_rows_py.append(idx)
             kept_meta.append((vi, ci, pi, vj, cj, pj))
-            absorbed.append(1)
+            absorbed_py.append(1)
         else:
-            absorbed[hit] += 1
+            absorbed_py[hit] += 1
 
-    out = ordered.iloc[kept_rows].reset_index(drop=True).copy()
-    out["n_support"] = np.asarray(absorbed, dtype=np.int64)
+    out = ordered.iloc[kept_rows_py].reset_index(drop=True).copy()
+    out["n_support"] = np.asarray(absorbed_py, dtype=np.int64)
     return out
 
 
@@ -1245,7 +1574,7 @@ def select_interactions_from_tables(
     if out_dir is not None:
         out_p = Path(out_dir)
         out_p.mkdir(parents=True, exist_ok=True)
-        t.to_parquet(out_p / "pairs_all.parquet", index=False)
+        write_parquet_fast(t, out_p / "pairs_all.parquet", index=False)
         keep_cols = [
             "track",
             "variant_i",

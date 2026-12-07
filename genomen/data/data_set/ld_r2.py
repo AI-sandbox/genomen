@@ -22,7 +22,95 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+try:
+    from numba import njit
+
+    _HAS_NUMBA = True
+except ImportError:  # pragma: no cover
+    _HAS_NUMBA = False
+
 logger = logging.getLogger(__name__)
+
+if _HAS_NUMBA:
+
+    @njit(cache=True)
+    def _pairs_among_chrom_numba(
+        key: np.ndarray,
+        r2_u16: np.ndarray,
+        ptr: np.ndarray,
+        ranks: np.ndarray,
+        in_ranks: np.ndarray,
+        rank_to_v: np.ndarray,
+        u_thr: np.uint16,
+    ):
+        n_c = len(in_ranks)
+        cnt = np.int64(0)
+        for idx in range(len(ranks)):
+            r = ranks[idx]
+            st = ptr[r]
+            en = ptr[r + 1]
+            for p in range(st, en):
+                if r2_u16[p] >= u_thr:
+                    b = r + (key[p] & np.int64(0xFFFFFFFF))
+                    if b < n_c and in_ranks[b]:
+                        cnt += 1
+        oi = np.empty(cnt, dtype=np.int64)
+        oj = np.empty(cnt, dtype=np.int64)
+        opos = np.empty(cnt, dtype=np.int64)
+        w = np.int64(0)
+        for idx in range(len(ranks)):
+            r = ranks[idx]
+            vr = rank_to_v[r]
+            st = ptr[r]
+            en = ptr[r + 1]
+            for p in range(st, en):
+                if r2_u16[p] >= u_thr:
+                    b = r + (key[p] & np.int64(0xFFFFFFFF))
+                    if b < n_c and in_ranks[b]:
+                        oi[w] = vr
+                        oj[w] = rank_to_v[b]
+                        opos[w] = p
+                        w += 1
+        return oi, oj, opos
+
+    @njit(cache=True)
+    def _pairs_among_subgraph_numba(
+        edge_vi: np.ndarray,
+        edge_vj: np.ndarray,
+        edge_r2: np.ndarray,
+        ptr: np.ndarray,
+        loc_q: np.ndarray,
+        in_q: np.ndarray,
+        r2_min: float,
+    ):
+        n_v = len(in_q)
+        cnt = np.int64(0)
+        for idx in range(len(loc_q)):
+            u = loc_q[idx]
+            st = ptr[u]
+            en = ptr[u + 1]
+            for p in range(st, en):
+                if edge_r2[p] >= r2_min:
+                    b = edge_vj[p]
+                    if b < n_v and in_q[b]:
+                        cnt += 1
+        oi = np.empty(cnt, dtype=np.int64)
+        oj = np.empty(cnt, dtype=np.int64)
+        or2 = np.empty(cnt, dtype=np.float32)
+        w = np.int64(0)
+        for idx in range(len(loc_q)):
+            u = loc_q[idx]
+            st = ptr[u]
+            en = ptr[u + 1]
+            for p in range(st, en):
+                if edge_r2[p] >= r2_min:
+                    b = edge_vj[p]
+                    if b < n_v and in_q[b]:
+                        oi[w] = edge_vi[p]
+                        oj[w] = b
+                        or2[w] = edge_r2[p]
+                        w += 1
+        return oi, oj, or2
 
 DEFAULT_CHROMS = tuple(str(c) for c in range(1, 23)) + ("X", "XY")
 BLOCK = 1024
@@ -322,6 +410,72 @@ def compute(
     )
 
 
+class _LDSubgraph:
+    """Pre-filtered in-memory LD subgraph for repeated `pairs_among` queries over a variant subset."""
+
+    def __init__(
+        self,
+        variants: npt.NDArray[np.int64],
+        vi: npt.NDArray[np.int64],
+        vj: npt.NDArray[np.int64],
+        r2: npt.NDArray[np.float32],
+        meta: dict,
+    ):
+        self.meta = meta
+        self.variants = np.unique(np.asarray(variants, dtype=np.int64))
+        n_v = len(self.variants)
+        if len(vi) == 0 or n_v == 0:
+            self._ptr = np.zeros(n_v + 1, dtype=np.int64)
+            self._loc_i = np.empty(0, dtype=np.int64)
+            self._loc_j = np.empty(0, dtype=np.int64)
+            self._r2 = np.empty(0, dtype=np.float32)
+            return
+        li = np.searchsorted(self.variants, vi)
+        lj = np.searchsorted(self.variants, vj)
+        ord_e = np.lexsort((lj, li))
+        self._loc_i = li[ord_e].astype(np.int64, copy=False)
+        self._loc_j = lj[ord_e].astype(np.int64, copy=False)
+        self._r2 = r2[ord_e].astype(np.float32, copy=False)
+        self._ptr = np.searchsorted(self._loc_i, np.arange(n_v + 1, dtype=np.int64))
+
+    def pairs_among(
+        self, variants: npt.ArrayLike, r2_min: float
+    ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.float32]]:
+        if len(self._r2) == 0 or len(self.variants) == 0:
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float32),
+            )
+        q = np.unique(np.asarray(variants, dtype=np.int64))
+        n_v = len(self.variants)
+        pos = np.searchsorted(self.variants, q)
+        ok = (pos < n_v) & (self.variants[np.minimum(pos, n_v - 1)] == q)
+        loc_q = pos[ok].astype(np.int64, copy=False)
+        if len(loc_q) <= 1:
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float32),
+            )
+        in_q = np.zeros(n_v, dtype=np.bool_)
+        in_q[loc_q] = True
+        r2_thr = float(np.float16(r2_min)) if r2_min > 0.0 else 0.0
+        if _HAS_NUMBA:
+            oi, oj, or2 = _pairs_among_subgraph_numba(
+                self._loc_i, self._loc_j, self._r2, self._ptr, loc_q, in_q, r2_thr
+            )
+            return self.variants[oi], self.variants[oj], or2
+        sel = (self._r2 >= r2_thr) & in_q[self._loc_i] & in_q[self._loc_j]
+        if not sel.any():
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float32),
+            )
+        return self.variants[self._loc_i[sel]], self.variants[self._loc_j[sel]], self._r2[sel]
+
+
 class LDTable:
     """Fast lookup over a cached local LD directory (`r2`, `pairs_among`, `neighbors`, `ld_scores`)."""
 
@@ -330,49 +484,143 @@ class LDTable:
         manifest_path = self.out_dir / "manifest.json"
         self.meta: dict = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
         self.data: dict[str, tuple[npt.NDArray[np.int64], npt.NDArray[np.float16]]] = {}
-        vids, chroms, ranks, scores = [], [], [], []
-        for f in sorted(self.out_dir.glob("ld_r2_chr*.npz")):
+        self._chrom_n_vars: dict[str, int] = {}
+        self._row_ptr: dict[str, npt.NDArray[np.int64]] = {}
+        files = sorted(self.out_dir.glob("ld_r2_chr*.npz"))
+
+        def _load_one(f: Path):
             c = f.stem.replace("ld_r2_chr", "")
-            z = np.load(f)
-            key = z["i"].astype(np.int64) * (1 << 32) + z["d"].astype(np.int64)
-            self.data[c] = (key, z["r2"])
-            vids.append(z["var_idx"])
-            chroms += [c] * len(z["var_idx"])
-            ranks.append(np.arange(len(z["var_idx"])))
-            if "ld_score" in z:
-                scores.append(pd.Series(z["ld_score"], index=z["var_idx"]))
-        self.vid = (
-            pd.Series(np.arange(sum(map(len, vids))), index=np.concatenate(vids))
-            if vids
-            else pd.Series(dtype=int)
-        )
+            with np.load(f) as z:
+                key = z["i"].astype(np.int64) * (1 << 32) + z["d"].astype(np.int64)
+                r2_arr = np.asarray(z["r2"])
+                v_idx = np.asarray(z["var_idx"], dtype=np.int64)
+                ld_s = np.asarray(z["ld_score"]) if "ld_score" in z else None
+            return c, key, r2_arr, v_idx, ld_s
+
+        if len(files) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(files))) as ex:
+                loaded = list(ex.map(_load_one, files))
+        else:
+            loaded = [_load_one(f) for f in files]
+
+        vids, chroms, ranks, scores = [], [], [], []
+        self._chrom_names: list[str] = []
+        chrom_codes = []
+        for c_id, (c, key, r2_arr, v_idx, ld_s) in enumerate(loaded):
+            self.data[c] = (key, r2_arr)
+            self._chrom_n_vars[c] = len(v_idx)
+            self._chrom_names.append(c)
+            vids.append(v_idx)
+            chroms += [c] * len(v_idx)
+            chrom_codes.append(np.full(len(v_idx), c_id, dtype=np.int32))
+            ranks.append(np.arange(len(v_idx), dtype=np.int64))
+            if ld_s is not None:
+                scores.append(pd.Series(ld_s, index=v_idx))
+        if vids:
+            all_vids = np.concatenate(vids)
+            self.vid = pd.Series(np.arange(len(all_vids)), index=all_vids)
+            ord_v = np.argsort(all_vids, kind="stable")
+            self._vid_keys = all_vids[ord_v]
+            self._vid_pos = ord_v.astype(np.int64)
+        else:
+            self.vid = pd.Series(dtype=int)
+            self._vid_keys = np.empty(0, dtype=np.int64)
+            self._vid_pos = np.empty(0, dtype=np.int64)
         self.chrom = np.array(chroms, dtype=object)
+        self._chrom_code = np.concatenate(chrom_codes) if chrom_codes else np.empty(0, dtype=np.int32)
         self.rank = np.concatenate(ranks) if ranks else np.array([], dtype=np.int64)
         self.ld_scores = pd.concat(scores).sort_index() if scores else pd.Series(dtype=np.float32)
+
+    def _lookup_pos(self, v: npt.NDArray[np.int64]) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.bool_]]:
+        n_k = len(self._vid_keys)
+        if n_k == 0 or len(v) == 0:
+            return np.empty(len(v), dtype=np.int64), np.zeros(len(v), dtype=np.bool_)
+        p = np.searchsorted(self._vid_keys, v)
+        ok = (p < n_k) & (self._vid_keys[np.minimum(p, n_k - 1)] == v)
+        pos = np.where(ok, self._vid_pos[np.minimum(p, n_k - 1)], -1)
+        return pos, ok
+
+    def _get_row_ptr(self, c: str) -> npt.NDArray[np.int64]:
+        ptr = self._row_ptr.get(c)
+        if ptr is None:
+            key, _ = self.data[c]
+            n_c = self._chrom_n_vars[c]
+            boundaries = np.arange(n_c + 1, dtype=np.int64) << np.int64(32)
+            ptr = np.searchsorted(key, boundaries)
+            self._row_ptr[c] = ptr
+        return ptr
+
+    def subset(self, variants: npt.ArrayLike, r2_min: float) -> _LDSubgraph:
+        """Build an in-memory LD subgraph over `variants` at `r2 >= r2_min` for fast repeated queries."""
+        v = np.unique(np.asarray(variants, dtype=np.int64))
+        vi, vj, r2 = self.pairs_among(v, r2_min)
+        return _LDSubgraph(v, vi, vj, r2, self.meta)
 
     def pairs_among(
         self, variants: npt.ArrayLike, r2_min: float
     ) -> tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.float32]]:
         """Return all stored pairs ``(vi, vj, r2)`` among ``variants`` with ``r2 >= r2_min``."""
         v = np.unique(np.asarray(variants, dtype=np.int64))
-        pv = self.vid.reindex(v).to_numpy()
-        ok = ~np.isnan(pv)
-        v, pv = v[ok], pv[ok].astype(np.int64)
+        if len(v) <= 1 or len(self._vid_keys) == 0 or float(r2_min) > 65504.0:
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float32),
+            )
+        pv, ok = self._lookup_pos(v)
+        v, pv = v[ok], pv[ok]
+        if len(v) <= 1:
+            return (
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.int64),
+                np.empty(0, dtype=np.float32),
+            )
+        u_thr = (
+            np.uint16(0)
+            if float(r2_min) <= 0.0
+            else np.float16(r2_min).view(np.uint16)
+        )
+        codes = self._chrom_code[pv]
+        ord_c = np.argsort(codes, kind="stable")
+        codes_s = codes[ord_c]
+        pv_s = pv[ord_c]
+        v_s = v[ord_c]
+        uniq_c, starts, counts = np.unique(codes_s, return_index=True, return_counts=True)
+
         out_i, out_j, out_r = [], [], []
-        for c, (key, r2) in self.data.items():
-            m = self.chrom[pv] == c
-            if not m.any() or not len(key):
+        for c_id, st, cnt in zip(uniq_c.tolist(), starts.tolist(), counts.tolist()):
+            if cnt <= 1:
                 continue
-            ranks = np.sort(self.rank[pv[m]])
-            rank_to_v = pd.Series(v[m], index=self.rank[pv[m]])
-            a = key >> 32
-            d = key & 0xFFFFFFFF
-            b = a + d
-            sel = (r2 >= r2_min) & np.isin(a, ranks) & np.isin(b, ranks)
-            if sel.any():
-                out_i.append(rank_to_v.reindex(a[sel]).to_numpy())
-                out_j.append(rank_to_v.reindex(b[sel]).to_numpy())
-                out_r.append(r2[sel].astype(np.float32))
+            c = self._chrom_names[c_id]
+            key, r2 = self.data[c]
+            if len(key) == 0:
+                continue
+            pv_c = pv_s[st : st + cnt]
+            v_c = v_s[st : st + cnt]
+            r_c = self.rank[pv_c]
+            n_c = self._chrom_n_vars[c]
+            in_ranks = np.zeros(n_c, dtype=np.bool_)
+            in_ranks[r_c] = True
+            rank_to_v = np.empty(n_c, dtype=np.int64)
+            rank_to_v[r_c] = v_c
+            ranks_sorted = np.sort(r_c)
+            ptr = self._get_row_ptr(c)
+            if _HAS_NUMBA:
+                oi, oj, opos = _pairs_among_chrom_numba(
+                    key, r2.view(np.uint16), ptr, ranks_sorted, in_ranks, rank_to_v, u_thr
+                )
+                if len(oi) > 0:
+                    out_i.append(oi)
+                    out_j.append(oj)
+                    out_r.append(r2[opos].astype(np.float32))
+            else:
+                a = key >> 32
+                b = a + (key & 0xFFFFFFFF)
+                sel = (r2 >= r2_min) & in_ranks[a] & in_ranks[np.minimum(b, n_c - 1)] & (b < n_c)
+                if sel.any():
+                    out_i.append(rank_to_v[a[sel]])
+                    out_j.append(rank_to_v[b[sel]])
+                    out_r.append(r2[sel].astype(np.float32))
         if not out_i:
             return np.array([], np.int64), np.array([], np.int64), np.array([], np.float32)
         return (
@@ -418,18 +666,24 @@ class LDTable:
         vi, vj = np.atleast_1d(vi).astype(np.int64), np.atleast_1d(vj).astype(np.int64)
         out = np.zeros(len(vi), dtype=np.float32)
         out[vi == vj] = 1.0
-        pi = self.vid.reindex(vi).to_numpy()
-        pj = self.vid.reindex(vj).to_numpy()
-        known = ~np.isnan(pi) & ~np.isnan(pj) & (vi != vj)
+        pi, ok_i = self._lookup_pos(vi)
+        pj, ok_j = self._lookup_pos(vj)
+        known = ok_i & ok_j & (vi != vj)
         if not known.any():
             return out
         k = np.where(known)[0]
-        pi, pj = pi[known].astype(np.int64), pj[known].astype(np.int64)
-        ci, cj = self.chrom[pi], self.chrom[pj]
+        pi, pj = pi[known], pj[known]
+        ci, cj = self._chrom_code[pi], self._chrom_code[pj]
+        same_c = ci == cj
+        if not same_c.any():
+            return out
+        k, pi, pj, ci = k[same_c], pi[same_c], pj[same_c], ci[same_c]
         a, b = np.minimum(self.rank[pi], self.rank[pj]), np.maximum(self.rank[pi], self.rank[pj])
-        for c, (key, r2) in self.data.items():
-            m = (ci == c) & (cj == c)
-            if not m.any() or not len(key):
+        for c_id in np.unique(ci).tolist():
+            m = ci == c_id
+            c = self._chrom_names[c_id]
+            key, r2 = self.data[c]
+            if not len(key):
                 continue
             q = a[m] * (1 << 32) + (b[m] - a[m])
             pos = np.minimum(np.searchsorted(key, q), len(key) - 1)
