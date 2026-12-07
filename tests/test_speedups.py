@@ -545,3 +545,205 @@ def test_oof_eval_type_weights_and_min_tree_weight_floor(tmp_path, monkeypatch):
     np.testing.assert_allclose(gm2.type_weights["tree"], gm1.type_weights["tree"], atol=1e-12)
     for k in gm1.oof_scores:
         np.testing.assert_allclose(gm2.oof_scores[k], gm1.oof_scores[k], atol=1e-10)
+
+
+def test_fast_shap_aggregation_matches_reference_exact(monkeypatch):
+    """Verify fast global SHAP, streaming decomposition, and MSB-radix interaction aggregation match exact references."""
+    from genomen.model.geno import shap_agg
+    from genomen.model.geno.geno_aggregator import GenoAggregator
+
+    rng = np.random.default_rng(123)
+    n_u = 400
+    u_vidx = np.arange(n_u, dtype=np.int64)
+    n_est = 12
+    is_lin = np.array([i % 2 == 0 for i in range(n_est)], dtype=bool)
+    vidxs = [
+        np.sort(rng.choice(n_u, size=120, replace=False)).astype(np.int64) for _ in range(n_est)
+    ]
+    shaps = [rng.normal(scale=0.1, size=120) for _ in range(n_est)]
+    shaps[0][3] = np.nan
+    abs_shaps = [np.abs(s) + 0.01 for s in shaps]
+
+    # 1. Global SHAP aggregation across all 3 weighted/mean strategies with partial filter_mask
+    #    testing both pure-NumPy and Numba paths via threshold override
+    for strat in ("mean", "loss-weighted-average", "type-weighted"):
+        agg = GenoAggregator(
+            classification=False,
+            cfg=AggregatorConfig(filter_strat="geq-average", agg_strat=strat),
+        )
+        scores = np.linspace(0.1, 1.0, n_est).tolist()
+        if strat == "type-weighted":
+            agg.member_weights = np.where(is_lin, 0.65 / is_lin.sum(), 0.35 / (~is_lin).sum())
+        agg.calibrate(agg_scores=scores)
+        base_mask = agg.filter_mask
+
+        # Reference via pandas groupby.apply(aggregator.aggregate_group)
+        def _ref_col(idxs, vals_list, col, fmask):
+            df = pd.concat(
+                [
+                    pd.DataFrame({"variant_idx": vidxs[i], col: vals_list[k], "estimator_idx": i})
+                    for k, i in enumerate(idxs)
+                ],
+                ignore_index=False,
+            )
+            return (
+                df.set_index("variant_idx", drop=True)
+                .groupby(level=0, sort=True)
+                .apply(
+                    lambda g: agg.aggregate_group(
+                        g,
+                        n_estimators=n_est,
+                        columns=[col],
+                        aggregate_coeffs=True,
+                        filter_mask=fmask,
+                    )
+                )[col]
+                .reindex(u_vidx)
+            )
+
+        all_i = list(range(n_est))
+        lin_i = [i for i in all_i if is_lin[i]]
+        nonlin_i = [i for i in all_i if not is_lin[i]]
+        lin_mask = is_lin & base_mask if base_mask is not None else is_lin
+        nonlin_mask = (~is_lin) & base_mask if base_mask is not None else ~is_lin
+        ref_df = pd.DataFrame(
+            {
+                "shap_values": _ref_col(all_i, shaps, "shap_values", base_mask),
+                "shap_values_abs": _ref_col(all_i, abs_shaps, "shap_values_abs", base_mask),
+                "shap_values_linear": _ref_col(
+                    lin_i, [shaps[i] for i in lin_i], "shap_values", lin_mask
+                ),
+                "shap_values_linear_abs": _ref_col(
+                    lin_i, [abs_shaps[i] for i in lin_i], "shap_values_abs", lin_mask
+                ),
+                "shap_values_nonlinear": _ref_col(
+                    nonlin_i, [shaps[i] for i in nonlin_i], "shap_values", nonlin_mask
+                ),
+                "shap_values_nonlinear_abs": _ref_col(
+                    nonlin_i, [abs_shaps[i] for i in nonlin_i], "shap_values_abs", nonlin_mask
+                ),
+            },
+            index=u_vidx,
+        )
+
+        w_all = shap_agg.active_weights(agg, n_est, base_mask)
+        w_lin = shap_agg.active_weights(agg, n_est, lin_mask)
+        w_nonlin = shap_agg.active_weights(agg, n_est, nonlin_mask)
+        for thr in (10**9, 1):  # pure NumPy path then Numba parallel path
+            monkeypatch.setattr(shap_agg, "_GLOBAL_SHAP_NUMBA_THRESHOLD", thr)
+            fast_df = shap_agg.aggregate_global_shap_arrays(
+                vidxs,
+                shaps,
+                abs_shaps,
+                u_vidx,
+                w_all,
+                is_linear=is_lin,
+                w_lin=w_lin,
+                w_nonlin=w_nonlin,
+            )
+            np.testing.assert_allclose(
+                fast_df.to_numpy(), ref_df.to_numpy(), atol=1e-12, rtol=1e-12, equal_nan=True
+            )
+
+    # 2. Streaming decomposition accumulation (both NumPy & Numba) with NaNs + filter_mask
+    n_rows, n_cols = 300, 4
+    cols = ["base_value", "main_effect", "additive", "nonadditive"]
+    arrs = [rng.normal(size=(n_rows, n_cols)) for _ in range(n_est)]
+    arrs[2][5, 1] = np.nan
+    arrs[7][5, 1] = np.nan
+    agg_d = GenoAggregator(
+        classification=False,
+        cfg=AggregatorConfig(filter_strat="geq-average", agg_strat="loss-weighted-average"),
+    )
+    agg_d.calibrate(agg_scores=np.linspace(0.1, 1.0, n_est).tolist())
+    w_d = shap_agg.active_weights(agg_d, n_est, agg_d.filter_mask)
+    ref_decomp = (
+        pd.concat(
+            [pd.DataFrame(arrs[i], columns=cols).assign(estimator_idx=i) for i in range(n_est)]
+        )
+        .groupby(level=0, sort=True)
+        .apply(
+            lambda g: agg_d.aggregate_group(
+                g,
+                n_estimators=n_est,
+                columns=cols,
+                aggregate_coeffs=False,
+                filter_mask=agg_d.filter_mask,
+            ),
+            include_groups=False,
+        )
+        .sort_index()
+    )
+    for thr in (10**9, 1):
+        monkeypatch.setattr(shap_agg, "_DECOMP_NUMBA_THRESHOLD", thr)
+        num = np.zeros((n_rows, n_cols), dtype=np.float64)
+        den = np.zeros((n_rows, n_cols), dtype=np.float64)
+        for i in range(n_est):
+            shap_agg.accumulate_weighted_2d(num, den, arrs[i], float(w_d[i]))
+        out = num / np.where(den > 0.0, den, 1.0)
+        np.testing.assert_allclose(out, ref_decomp[cols].to_numpy(), atol=1e-12, rtol=1e-12)
+
+    # 3. Pairwise interactions (NumPy vs Numba MSB-radix + dropped_keys + bitmask counts + top_k)
+    ann = pd.DataFrame(
+        {
+            "chr_name": ["1"] * n_u,
+            "chr_position": np.arange(n_u) * 1000,
+            "snp": [f"rs{i}" for i in range(n_u)],
+        },
+        index=u_vidx,
+    )
+    score_cols = GenoEstimator.INTERACTION_SCORE_COLS
+    kept_mask = agg_d.filter_mask
+    k_keys, k_w, k_c0, k_c1, k_c2, k_c3, k_c4, k_fl, d_keys = [], [], [], [], [], [], [], [], []
+    for i in range(n_est):
+        vi = rng.choice(vidxs[i], size=200)
+        vj = rng.choice(vidxs[i], size=200)
+        lo, hi = np.minimum(vi, vj), np.maximum(vi, vj)
+        m = lo != hi
+        uk = np.unique((lo[m] << 32) | hi[m])
+        vi, vj = (uk >> 32).astype(np.int64), (uk & 0xFFFFFFFF).astype(np.int64)
+        mk = len(vi)
+        v0 = rng.normal(size=mk)
+        v1 = np.abs(v0)
+        v2 = v1 * 1.1
+        v3 = v1 * 1.2
+        v4 = rng.integers(1, 50, size=mk).astype(np.float64)
+        fl = np.zeros(mk)
+        fl[:5] = 1.0
+        # Check top_k_member_interactions ordering
+        mi_df = shap_agg.top_k_member_interactions(vi, vj, v2, v1, v3, v4, i, top_k=10)
+        assert len(mi_df) == min(10, mk)
+        assert np.all(np.diff(mi_df["interact_values_rms"].to_numpy()) <= 0)
+        if kept_mask[i]:
+            k_keys.append(uk)
+            k_w.append(np.full(mk, float(w_d[i]), dtype=np.float64))
+            k_c0.append(v0)
+            k_c1.append(v1)
+            k_c2.append(v2)
+            k_c3.append(v3)
+            k_c4.append(v4)
+            k_fl.append(fl)
+        else:
+            d_keys.append(uk)
+
+    monkeypatch.setattr(shap_agg, "_RADIX_NUMBA_THRESHOLD", 10**9)
+    monkeypatch.setattr(shap_agg, "_BITMASK_NUMBA_THRESHOLD", 10**9)
+    df_np = shap_agg.aggregate_interactions_fast(
+        k_keys, k_w, (k_c0, k_c1, k_c2, k_c3, k_c4), k_fl, d_keys, vidxs, ann, score_cols
+    )
+    monkeypatch.setattr(shap_agg, "_RADIX_NUMBA_THRESHOLD", 1)
+    monkeypatch.setattr(shap_agg, "_BITMASK_NUMBA_THRESHOLD", 1)
+    df_nb = shap_agg.aggregate_interactions_fast(
+        k_keys, k_w, (k_c0, k_c1, k_c2, k_c3, k_c4), k_fl, d_keys, vidxs, ann, score_cols
+    )
+    assert np.array_equal(df_np["variant_i"].to_numpy(), df_nb["variant_i"].to_numpy())
+    assert np.array_equal(df_np["variant_j"].to_numpy(), df_nb["variant_j"].to_numpy())
+    for c in (
+        *score_cols,
+        "interact_values_selfreq",
+        "n_estimators_with_both",
+        "n_estimators_seen",
+    ):
+        np.testing.assert_allclose(df_np[c].to_numpy(), df_nb[c].to_numpy(), atol=1e-12, rtol=1e-12)
+    for c in ("chr_i", "pos_i", "snp_i", "chr_j", "pos_j", "snp_j"):
+        assert np.array_equal(df_np[c].to_numpy(), df_nb[c].to_numpy())

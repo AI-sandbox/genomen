@@ -42,6 +42,14 @@ from ...data.data_set.data_set import copy_train_stats
 from ..configs import ExplainConfig, GenoConfig, ModelConfig, TrainConfig
 from ..configs.train_config import map_device_to_cuda_visible
 from .geno_aggregator import GenoAggregator
+from .shap_agg import (
+    accumulate_weighted_2d,
+    active_weights,
+    aggregate_global_shap_arrays,
+    aggregate_interactions_fast,
+    fast_pair_membership_counts,
+    top_k_member_interactions,
+)
 from .weak_geno_estimator import WeakGenoEstimator, interaction_worker
 
 try:
@@ -426,6 +434,48 @@ class GenoEstimator:
         if drop_cols:
             self.annotation_df = self.annotation_df.drop(columns=drop_cols)
         has_abs_col = all("shap_values_abs" in est.annotation_df.columns for est in weak_estimators)
+        n_est = len(weak_estimators)
+        base_mask = self.aggregator.filter_mask
+        w_all = active_weights(self.aggregator, n_est, base_mask)
+        if w_all is not None:
+            vidxs_list = [est.variant_idxs for est in weak_estimators]
+            signed_list = [est.annotation_df["shap_values"].to_numpy() for est in weak_estimators]
+            abs_list = [
+                (
+                    est.annotation_df["shap_values_abs"].to_numpy()
+                    if has_abs_col
+                    else np.abs(signed_list[i])
+                )
+                for i, est in enumerate(weak_estimators)
+            ]
+            if self.cfg.is_ensemble:
+                is_lin = np.array(
+                    [est.cfg.model_type == "linear" for est in weak_estimators], dtype=bool
+                )
+                lin_mask = is_lin & base_mask if base_mask is not None else is_lin
+                nonlin_mask = (~is_lin) & base_mask if base_mask is not None else ~is_lin
+                w_lin = active_weights(self.aggregator, n_est, lin_mask)
+                w_nonlin = active_weights(self.aggregator, n_est, nonlin_mask)
+                shap_agg = aggregate_global_shap_arrays(
+                    vidxs_list,
+                    signed_list,
+                    abs_list,
+                    self.annotation_df.index.to_numpy(),
+                    w_all,
+                    is_linear=is_lin,
+                    w_lin=w_lin,
+                    w_nonlin=w_nonlin,
+                )
+            else:
+                shap_agg = aggregate_global_shap_arrays(
+                    vidxs_list,
+                    signed_list,
+                    abs_list,
+                    self.annotation_df.index.to_numpy(),
+                    w_all,
+                )
+            self.annotation_df = self.annotation_df.join(shap_agg, how="left")
+            return
 
         def _abs_shap_source_df(estimators_with_global_idx):
             if has_abs_col:
@@ -2524,27 +2574,50 @@ class GenoEstimator:
             )
         linear_pred = np.full(n_rows, np.nan)
         if member_preds:
-            lin_df = pd.concat(
-                [
-                    pd.DataFrame({"linear_pred": p, "estimator_idx": i}, index=explain_sample_idxs)
-                    for i, p in member_preds.items()
-                ]
-            )
-            lin_agg = (
-                lin_df.groupby(level=0, sort=True)
-                .apply(
-                    lambda grp: self.aggregator.aggregate_group(
-                        group=grp,
-                        columns=["linear_pred"],
-                        n_estimators=n_models,
-                        aggregate_coeffs=False,
-                        filter_mask=filter_mask,
-                    ),
-                    include_groups=False,
+            w_lin_all = active_weights(self.aggregator, n_models, filter_mask)
+            if w_lin_all is not None:
+                lin_num = np.zeros((n_rows, 1), dtype=np.float64)
+                lin_den = np.zeros((n_rows, 1), dtype=np.float64)
+                for i, p in member_preds.items():
+                    accumulate_weighted_2d(
+                        lin_num,
+                        lin_den,
+                        np.asarray(p, dtype=np.float64)[:, None],
+                        float(w_lin_all[i]),
+                    )
+                lin_vals = (lin_num / np.where(lin_den > 0.0, lin_den, 1.0)).reshape(-1)
+                if np.array_equal(decomposition.index.to_numpy(), explain_sample_idxs):
+                    linear_pred = lin_vals
+                else:
+                    linear_pred = (
+                        pd.Series(lin_vals, index=explain_sample_idxs)
+                        .reindex(decomposition.index)
+                        .to_numpy()
+                    )
+            else:
+                lin_df = pd.concat(
+                    [
+                        pd.DataFrame(
+                            {"linear_pred": p, "estimator_idx": i}, index=explain_sample_idxs
+                        )
+                        for i, p in member_preds.items()
+                    ]
                 )
-                .sort_index()
-            )
-            linear_pred = lin_agg["linear_pred"].reindex(decomposition.index).to_numpy()
+                lin_agg = (
+                    lin_df.groupby(level=0, sort=True)
+                    .apply(
+                        lambda grp: self.aggregator.aggregate_group(
+                            group=grp,
+                            columns=["linear_pred"],
+                            n_estimators=n_models,
+                            aggregate_coeffs=False,
+                            filter_mask=filter_mask,
+                        ),
+                        include_groups=False,
+                    )
+                    .sort_index()
+                )
+                linear_pred = lin_agg["linear_pred"].reindex(decomposition.index).to_numpy()
         else:
             w_linear, w_tree = 0.0, 1.0
 
@@ -2575,7 +2648,17 @@ class GenoEstimator:
             elif i in member_preds:
                 all_preds.append(member_preds[i])
             elif i in tree_frames:
-                all_preds.append(tree_frames[i]["raw_pred"].reindex(decomposition.index).to_numpy())
+                tf = tree_frames[i]
+                if isinstance(tf, pd.DataFrame):
+                    all_preds.append(tf["raw_pred"].reindex(decomposition.index).to_numpy())
+                elif np.array_equal(decomposition.index.to_numpy(), explain_sample_idxs):
+                    all_preds.append(tf)
+                else:
+                    all_preds.append(
+                        pd.Series(tf, index=explain_sample_idxs)
+                        .reindex(decomposition.index)
+                        .to_numpy()
+                    )
             else:
                 all_preds.append(
                     np.asarray(
@@ -2608,30 +2691,7 @@ class GenoEstimator:
         variant_j: npt.NDArray,
         chunk: int = 200_000,
     ) -> npt.NDArray:
-        all_vidx = np.unique(np.concatenate([np.asarray(v) for v in member_variant_idxs]))
-        col = pd.Series(np.arange(len(all_vidx)), index=all_vidx)
-        M = np.zeros((len(member_variant_idxs), len(all_vidx)), dtype=bool)
-        for e, vidx in enumerate(member_variant_idxs):
-            M[e, col.reindex(np.asarray(vidx)).to_numpy(dtype=np.int64)] = True
-        ci = col.reindex(np.asarray(variant_i)).to_numpy()
-        cj = col.reindex(np.asarray(variant_j)).to_numpy()
-        out = np.zeros(len(ci), dtype=np.int64)
-        valid = ~(np.isnan(ci) | np.isnan(cj))
-        ci = (
-            ci.astype(np.int64, copy=False)
-            if valid.all()
-            else np.where(valid, ci, 0).astype(np.int64)
-        )
-        cj = (
-            cj.astype(np.int64, copy=False)
-            if valid.all()
-            else np.where(valid, cj, 0).astype(np.int64)
-        )
-        for start in range(0, len(ci), chunk):
-            sl = slice(start, start + chunk)
-            out[sl] = (M[:, ci[sl]] & M[:, cj[sl]]).sum(axis=0)
-        out[~valid] = 0
-        return out
+        return fast_pair_membership_counts(member_variant_idxs, variant_i, variant_j, chunk=chunk)
 
     def _run_interaction_stage(
         self,
@@ -2718,7 +2778,36 @@ class GenoEstimator:
                     device,
                 )
 
-        interact_dfs, main_dfs, decomp_dfs, summary_rows = [], [], [], []
+        n_models = len(self.model)
+        kept = (
+            np.ones(n_models, dtype=bool)
+            if filter_mask is None
+            else np.asarray(filter_mask, dtype=bool)
+        )
+        w_all = active_weights(self.aggregator, n_models, filter_mask)
+        use_fast_agg = w_all is not None
+
+        # Streaming accumulators for fast path (avoids giant pd.concat & groupby.apply)
+        main_vidxs, main_diag, main_diag_abs, main_est_idxs = [], [], [], []
+        decomp_cols: list[str] | None = None
+        decomp_num: npt.NDArray[np.float64] | None = None
+        decomp_den: npt.NDArray[np.float64] | None = None
+        decomp_count = 0
+        tree_raw_preds: dict[int, npt.NDArray[np.float64]] = {}
+        decomp_dfs: list[pd.DataFrame] = []
+
+        mi_parts: list[pd.DataFrame] = []
+        kept_keys_parts: list[npt.NDArray[np.int64]] = []
+        kept_w_parts: list[npt.NDArray[np.float64]] = []
+        kept_c0: list[npt.NDArray[np.float64]] = []
+        kept_c1: list[npt.NDArray[np.float64]] = []
+        kept_c2: list[npt.NDArray[np.float64]] = []
+        kept_c3: list[npt.NDArray[np.float64]] = []
+        kept_c4: list[npt.NDArray[np.float64]] = []
+        kept_flag_parts: list[npt.NDArray[np.float64]] = []
+        dropped_keys_parts: list[npt.NDArray[np.int64]] = []
+        interact_dfs: list[pd.DataFrame] = []
+        summary_rows = []
         pbar = tqdm(total=len(tree_model_pairs), desc="Computing interaction values")
         try:
             with parallel_config(backend="loky", inner_max_num_threads=1):
@@ -2731,7 +2820,8 @@ class GenoEstimator:
                 for (global_i, model), result in zip(tree_model_pairs, results):
                     model.interactions = None
                     model.expected_value = result["expected_value"]
-                    model.decomposition = result["decomposition"]
+                    decomp_local = result["decomposition"]
+                    model.decomposition = decomp_local
                     model.local_accuracy_max_err = result.get("local_accuracy_max_err")
                     if (
                         pair_contrib_sum is not None
@@ -2739,51 +2829,126 @@ class GenoEstimator:
                     ):
                         pair_contrib_sum[:, column_maps[global_i]] += result["pair_contributions"]
                     if result["diag"] is None:
+                        model.decomposition = None
                         pbar.update(1)
                         continue
                     variant_idxs = model.variant_idxs
                     main_effects = result["diag"]
-                    main_dfs.append(
-                        pd.DataFrame(
-                            {
-                                "variant_idx": variant_idxs,
-                                "shap_main_effect": main_effects,
-                                "shap_main_effect_abs": result["diag_abs"],
-                                "estimator_idx": global_i,
-                            }
-                        )
-                    )
+                    main_vidxs.append(variant_idxs)
+                    main_diag.append(main_effects)
+                    main_diag_abs.append(result["diag_abs"])
+                    main_est_idxs.append(global_i)
+
                     rows, cols, vals = result["rows"], result["cols"], result["vals"]
                     if len(rows) > 0:
                         vals_abs = result["vals_abs"]
+                        vals_rms = result["vals_rms"]
+                        vals_abs_carrier = result.get("vals_abs_carrier")
+                        n_carriers = result.get("n_carriers")
                         top_k = int(interaction_top_k or 0)
                         top_flag = np.zeros(len(vals_abs), dtype=np.float64)
                         if top_k > 0:
-                            top_flag[np.argsort(-vals_abs, kind="stable")[:top_k]] = 1.0
-                        interact_dfs.append(
-                            pd.DataFrame(
-                                {
-                                    "variant_i": variant_idxs[rows],
-                                    "variant_j": variant_idxs[cols],
-                                    "interact_values": vals,
-                                    "interact_values_abs": vals_abs,
-                                    "interact_values_rms": result["vals_rms"],
-                                    "interact_values_abs_carrier": result.get("vals_abs_carrier"),
-                                    "n_joint_carriers": result.get("n_carriers"),
-                                    "top_flag": top_flag,
-                                    "estimator_idx": global_i,
-                                }
+                            if len(vals_abs) > top_k:
+                                tk = np.argpartition(-vals_abs, top_k)[:top_k]
+                                top_flag[tk] = 1.0
+                            else:
+                                top_flag[:] = 1.0
+                        raw_vi = variant_idxs[rows]
+                        raw_vj = variant_idxs[cols]
+                        vi = np.minimum(raw_vi, raw_vj).astype(np.int64, copy=False)
+                        vj = np.maximum(raw_vi, raw_vj).astype(np.int64, copy=False)
+
+                        if keep_member_interactions:
+                            mi_parts.append(
+                                top_k_member_interactions(
+                                    vi,
+                                    vj,
+                                    np.asarray(vals_rms, dtype=np.float64),
+                                    np.asarray(vals_abs, dtype=np.float64),
+                                    vals_abs_carrier,
+                                    n_carriers,
+                                    global_i,
+                                    int(member_interactions_top_k),
+                                )
                             )
-                        )
+
+                        if use_fast_agg:
+                            keys_m = (vi << 32) | vj
+                            if kept[global_i]:
+                                kept_keys_parts.append(keys_m)
+                                kept_w_parts.append(
+                                    np.full(len(keys_m), float(w_all[global_i]), dtype=np.float64)
+                                )
+                                kept_c0.append(np.asarray(vals, dtype=np.float64))
+                                kept_c1.append(np.asarray(vals_abs, dtype=np.float64))
+                                kept_c2.append(np.asarray(vals_rms, dtype=np.float64))
+                                kept_c3.append(
+                                    np.asarray(vals_abs_carrier, dtype=np.float64)
+                                    if vals_abs_carrier is not None
+                                    else np.full(len(keys_m), np.nan, dtype=np.float64)
+                                )
+                                kept_c4.append(
+                                    np.asarray(n_carriers, dtype=np.float64)
+                                    if n_carriers is not None
+                                    else np.full(len(keys_m), np.nan, dtype=np.float64)
+                                )
+                                kept_flag_parts.append(top_flag)
+                            else:
+                                dropped_keys_parts.append(keys_m)
+                        else:
+                            interact_dfs.append(
+                                pd.DataFrame(
+                                    {
+                                        "variant_i": vi,
+                                        "variant_j": vj,
+                                        "interact_values": vals,
+                                        "interact_values_abs": vals_abs,
+                                        "interact_values_rms": vals_rms,
+                                        "interact_values_abs_carrier": vals_abs_carrier,
+                                        "n_joint_carriers": n_carriers,
+                                        "top_flag": top_flag,
+                                        "estimator_idx": global_i,
+                                    }
+                                )
+                            )
+
                     summary_rows.append(
                         self._decomposition_summary_row(
                             global_i, model, main_effects.sum(), vals.sum()
                         )
                     )
-                    if per_individual:
-                        decomp = model.decomposition.copy()
-                        decomp["estimator_idx"] = global_i
-                        decomp_dfs.append(decomp)
+                    if per_individual and decomp_local is not None:
+                        if use_fast_agg:
+                            if decomp_cols is None:
+                                set_cols = [
+                                    c
+                                    for c in decomp_local.columns
+                                    if c.startswith(("nonadditive_", "raw_pred_"))
+                                ]
+                                decomp_cols = list(self.DECOMPOSITION_COLS) + set_cols
+                                decomp_num = np.zeros(
+                                    (len(explain_sample_idxs), len(decomp_cols)), dtype=np.float64
+                                )
+                                decomp_den = np.zeros(
+                                    (len(explain_sample_idxs), len(decomp_cols)), dtype=np.float64
+                                )
+                            if np.array_equal(decomp_local.index.to_numpy(), explain_sample_idxs):
+                                aligned_df = decomp_local
+                            else:
+                                aligned_df = decomp_local.reindex(explain_sample_idxs)
+                            arr = aligned_df[decomp_cols].to_numpy(dtype=np.float64, copy=False)
+                            accumulate_weighted_2d(
+                                decomp_num, decomp_den, arr, float(w_all[global_i])
+                            )
+                            tree_raw_preds[global_i] = aligned_df["raw_pred"].to_numpy(
+                                dtype=np.float64, copy=True
+                            )
+                            decomp_count += 1
+                        else:
+                            decomp = decomp_local.copy()
+                            decomp["estimator_idx"] = global_i
+                            decomp_dfs.append(decomp)
+                    model.decomposition = None
                     pbar.update(1)
         finally:
             pbar.close()
@@ -2791,31 +2956,80 @@ class GenoEstimator:
         summary_df = pd.DataFrame(summary_rows) if summary_rows else None
 
         main_effects_agg = None
-        if main_dfs:
-            tree_mask = np.zeros(len(self.model), dtype=bool)
+        if main_vidxs:
+            tree_mask = np.zeros(n_models, dtype=bool)
             tree_mask[[i for i, _ in tree_model_pairs]] = True
             main_filter_mask = tree_mask & filter_mask if filter_mask is not None else tree_mask
-            main_df = (
-                pd.concat(main_dfs, ignore_index=True)
-                .set_index("variant_idx", drop=True)
-                .groupby(level=0, sort=True)
-                .apply(
-                    lambda grp: self.aggregator.aggregate_group(
-                        group=grp,
-                        columns=["shap_main_effect", "shap_main_effect_abs"],
-                        n_estimators=len(self.model),
-                        aggregate_coeffs=True,
-                        filter_mask=main_filter_mask,
-                    ),
-                    include_groups=False,
+            w_main_full = active_weights(self.aggregator, n_models, main_filter_mask)
+            if w_main_full is not None:
+                w_main_sub = np.array([w_main_full[i] for i in main_est_idxs], dtype=np.float64)
+                u_main = np.unique(np.concatenate([np.asarray(v) for v in main_vidxs]))
+                main_effects_agg = aggregate_global_shap_arrays(
+                    main_vidxs,
+                    main_diag,
+                    main_diag_abs,
+                    u_main,
+                    w_main_sub,
+                    col_names=("shap_main_effect", "shap_main_effect_abs"),
                 )
-                .sort_index()
-            )
-            main_effects_agg = main_df[["shap_main_effect", "shap_main_effect_abs"]]
+            else:
+                main_dfs = [
+                    pd.DataFrame(
+                        {
+                            "variant_idx": v,
+                            "shap_main_effect": d,
+                            "shap_main_effect_abs": da,
+                            "estimator_idx": gi,
+                        }
+                    )
+                    for v, d, da, gi in zip(main_vidxs, main_diag, main_diag_abs, main_est_idxs)
+                ]
+                main_df = (
+                    pd.concat(main_dfs, ignore_index=True)
+                    .set_index("variant_idx", drop=True)
+                    .groupby(level=0, sort=True)
+                    .apply(
+                        lambda grp: self.aggregator.aggregate_group(
+                            group=grp,
+                            columns=["shap_main_effect", "shap_main_effect_abs"],
+                            n_estimators=n_models,
+                            aggregate_coeffs=True,
+                            filter_mask=main_filter_mask,
+                        ),
+                        include_groups=False,
+                    )
+                    .sort_index()
+                )
+                main_effects_agg = main_df[["shap_main_effect", "shap_main_effect_abs"]]
 
         decomposition = None
         ensemble_info = None
-        if decomp_dfs:
+        if use_fast_agg and decomp_count > 0 and decomp_num is not None and decomp_cols is not None:
+            agg_arr = decomp_num / np.where(decomp_den > 0.0, decomp_den, 1.0)
+            agg_decomp_df = pd.DataFrame(
+                agg_arr,
+                index=pd.Index(explain_sample_idxs, name="sample_idx"),
+                columns=decomp_cols,
+            )
+            agg_decomp_df["n_estimators"] = int(decomp_count)
+            pheno = data_set.phenotype
+            iid_map = pheno.annotation_df["iid"]
+            if hasattr(pheno, "_is_duplicate"):
+                iid_map = iid_map[~pheno._is_duplicate]
+            agg_decomp_df["iid"] = agg_decomp_df.index.map(iid_map)
+            decomposition = agg_decomp_df
+            ensemble_info = self._add_ensemble_columns(
+                decomposition,
+                data_set,
+                explain_sample_idxs,
+                tree_model_pairs,
+                filter_mask,
+                tree_raw_preds,
+            )
+            if ensemble_info is not None and summary_df is not None:
+                for key in ("w_linear", "w_tree", "max_abs_err"):
+                    summary_df[f"ensemble_{key}"] = ensemble_info[key]
+        elif decomp_dfs:
             decomp_df = pd.concat(decomp_dfs)
             set_cols = [c for c in decomp_df.columns if c.startswith(("nonadditive_", "raw_pred_"))]
             n_contributing = decomp_df.groupby(level=0).size()
@@ -2825,7 +3039,7 @@ class GenoEstimator:
                     lambda grp: self.aggregator.aggregate_group(
                         group=grp,
                         columns=self.DECOMPOSITION_COLS + set_cols,
-                        n_estimators=len(self.model),
+                        n_estimators=n_models,
                         aggregate_coeffs=False,
                         filter_mask=filter_mask,
                     ),
@@ -2855,124 +3069,44 @@ class GenoEstimator:
                     summary_df[f"ensemble_{key}"] = ensemble_info[key]
 
         interactions = None
-        member_interactions = None
-        if interact_dfs:
-            interact_df = pd.concat(interact_dfs, ignore_index=True)
-            vi = interact_df[["variant_i", "variant_j"]].to_numpy()
-            interact_df["variant_i"] = vi.min(axis=1)
-            interact_df["variant_j"] = vi.max(axis=1)
-            if keep_member_interactions:
-                top_k = int(member_interactions_top_k)
-                member_cols = [
-                    "variant_i",
-                    "variant_j",
-                    "interact_values_rms",
-                    "interact_values_abs",
-                    "interact_values_abs_carrier",
-                    "n_joint_carriers",
-                    "estimator_idx",
-                ]
-                member_interactions = (
-                    interact_df[[c for c in member_cols if c in interact_df]]
-                    .sort_values("interact_values_rms", ascending=False)
-                    .groupby("estimator_idx", sort=True)
-                    .head(top_k)
-                    .reset_index(drop=True)
-                )
-
-            # Vectorized aggregation across kept estimators (avoids per-pair pandas .apply)
-            strat = self.aggregator.cfg.agg_strat
-            n_models = len(self.model)
-            kept = (
-                np.ones(n_models, dtype=bool)
-                if filter_mask is None
-                else np.asarray(filter_mask, dtype=bool)
+        member_interactions = pd.concat(mi_parts, ignore_index=True) if mi_parts else None
+        if use_fast_agg and kept_keys_parts:
+            interactions = aggregate_interactions_fast(
+                kept_keys_parts=kept_keys_parts,
+                kept_w_parts=kept_w_parts,
+                kept_val_parts=(kept_c0, kept_c1, kept_c2, kept_c3, kept_c4),
+                kept_flag_parts=kept_flag_parts,
+                dropped_keys_parts=dropped_keys_parts,
+                member_variant_idxs=[m.variant_idxs for _, m in tree_model_pairs],
+                annotation_df=self.annotation_df,
+                score_cols=self.INTERACTION_SCORE_COLS,
             )
-            if strat in ("mean", "loss-weighted-average", "type-weighted"):
-                w_all = (
-                    np.ones(n_models, dtype=np.float64)
-                    if strat == "mean"
-                    else np.asarray(self.aggregator.agg_weights, dtype=np.float64)
-                )
-                w_all = np.where(kept, w_all, 0.0)
-                est_idx = interact_df["estimator_idx"].to_numpy(dtype=np.int64)
-                in_kept = kept[est_idx]
-                sub_df = interact_df[in_kept]
-                p_i = sub_df["variant_i"].to_numpy(dtype=np.int64)
-                p_j = sub_df["variant_j"].to_numpy(dtype=np.int64)
-                keys = p_i * (1 << 32) + p_j
-                u_keys, inv = np.unique(keys, return_inverse=True)
-                w_row = w_all[sub_df["estimator_idx"].to_numpy(dtype=np.int64)]
-                n_u = len(u_keys)
-                agg_cols = {}
-                for col in self.INTERACTION_SCORE_COLS:
-                    vals = sub_df[col].to_numpy(dtype=np.float64)
-                    fin = np.isfinite(vals)
-                    num = np.bincount(inv, weights=np.where(fin, vals * w_row, 0.0), minlength=n_u)
-                    den = np.bincount(inv, weights=np.where(fin, w_row, 0.0), minlength=n_u)
-                    agg_cols[col] = num / np.where(den > 0, den, 1.0)
-                n_seen_arr = np.bincount(
-                    (
-                        np.unique(keys, return_inverse=True)[1]
-                        if filter_mask is None
-                        else np.searchsorted(
-                            u_keys,
-                            interact_df["variant_i"].to_numpy(np.int64) * (1 << 32)
-                            + interact_df["variant_j"].to_numpy(np.int64),
-                        )
-                    ),
-                    minlength=n_u,
-                )
-                if filter_mask is not None:
-                    # Exact seen count across all rows matching u_keys
-                    all_keys = interact_df["variant_i"].to_numpy(np.int64) * (
-                        1 << 32
-                    ) + interact_df["variant_j"].to_numpy(np.int64)
-                    pos_k = np.searchsorted(u_keys, all_keys)
-                    hit_k = (pos_k < n_u) & (u_keys[np.minimum(pos_k, max(n_u - 1, 0))] == all_keys)
-                    n_seen_arr = np.bincount(pos_k[hit_k], minlength=n_u)
-                n_flagged_arr = np.bincount(
-                    inv, weights=sub_df["top_flag"].to_numpy(dtype=np.float64), minlength=n_u
-                )
-                uv_i = (u_keys >> 32).astype(np.int64)
-                uv_j = (u_keys & 0xFFFFFFFF).astype(np.int64)
-                interact_df = pd.DataFrame(
-                    agg_cols,
-                    index=pd.MultiIndex.from_arrays([uv_i, uv_j], names=["variant_i", "variant_j"]),
-                )
-                n_with_both = self._pair_membership_counts(
-                    [m.variant_idxs for _, m in tree_model_pairs], uv_i, uv_j
-                )
-                interact_df["interact_values_selfreq"] = n_flagged_arr / np.maximum(n_with_both, 1)
-                interact_df["n_estimators_with_both"] = n_with_both
-                interact_df["n_estimators_seen"] = n_seen_arr
-                interact_df = interact_df.reset_index()
-            else:
-                grouped = interact_df.groupby(["variant_i", "variant_j"], sort=True)
-                n_seen = grouped.size().rename("n_estimators_seen")
-                n_flagged = grouped["top_flag"].sum()
-                interact_df = grouped.apply(
-                    lambda grp: self.aggregator.aggregate_group(
-                        group=grp,
-                        columns=self.INTERACTION_SCORE_COLS,
-                        n_estimators=len(self.model),
-                        aggregate_coeffs=False,
-                        filter_mask=filter_mask,
-                    ),
-                    include_groups=False,
-                ).sort_index()
-                pair_index = interact_df.index
-                n_with_both = self._pair_membership_counts(
-                    [m.variant_idxs for _, m in tree_model_pairs],
-                    pair_index.get_level_values(0).to_numpy(),
-                    pair_index.get_level_values(1).to_numpy(),
-                )
-                interact_df["interact_values_selfreq"] = n_flagged.reindex(
-                    pair_index
-                ).to_numpy() / np.maximum(n_with_both, 1)
-                interact_df["n_estimators_with_both"] = n_with_both
-                interact_df = interact_df.join(n_seen).reset_index()
-
+        elif interact_dfs:
+            interact_df = pd.concat(interact_dfs, ignore_index=True)
+            grouped = interact_df.groupby(["variant_i", "variant_j"], sort=True)
+            n_seen = grouped.size().rename("n_estimators_seen")
+            n_flagged = grouped["top_flag"].sum()
+            interact_df = grouped.apply(
+                lambda grp: self.aggregator.aggregate_group(
+                    group=grp,
+                    columns=self.INTERACTION_SCORE_COLS,
+                    n_estimators=n_models,
+                    aggregate_coeffs=False,
+                    filter_mask=filter_mask,
+                ),
+                include_groups=False,
+            ).sort_index()
+            pair_index = interact_df.index
+            n_with_both = self._pair_membership_counts(
+                [m.variant_idxs for _, m in tree_model_pairs],
+                pair_index.get_level_values(0).to_numpy(),
+                pair_index.get_level_values(1).to_numpy(),
+            )
+            interact_df["interact_values_selfreq"] = n_flagged.reindex(
+                pair_index
+            ).to_numpy() / np.maximum(n_with_both, 1)
+            interact_df["n_estimators_with_both"] = n_with_both
+            interact_df = interact_df.join(n_seen).reset_index()
             interactions = interact_df.merge(
                 self.annotation_df.rename(
                     columns={"chr_name": "chr_i", "chr_position": "pos_i", "snp": "snp_i"}
@@ -2991,7 +3125,7 @@ class GenoEstimator:
 
         pair_contributions = None
         if pair_contrib_sum is not None:
-            n_tree = max(len(decomp_dfs), 1)
+            n_tree = max(decomp_count if use_fast_agg else len(decomp_dfs), 1)
             labels = [
                 f"{int(i)}:{int(j)}"
                 for i, j in zip(pair_columns["variant_i"], pair_columns["variant_j"])
