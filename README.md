@@ -16,9 +16,15 @@
 
 ## Overview
 
-Genomic Ensembling (GenomEn) is an ensemble framework for genotype-to-phenotype prediction that combines linear and non-linear estimators to capture gene-gene interactions often overlooked by traditional polygenic risk score (PRS) methods. For more details on the methods, please refer to our [paper](https://github.com/AI-sandbox).
+Genomic Ensembling (GenomEn) is an ensemble framework for genotype-to-phenotype prediction that combines linear and non-linear estimators to capture gene-gene interactions often overlooked by traditional polygenic risk score (PRS) methods.
 
-The package enables researchers to improve predictive performance beyond conventional linear PRS approaches by modeling higher-order genetic interactions. GenomEn natively supports variants on the X sex chromosome (including dosage-compensation / per-sex scaling and pseudoautosomal region handling), computes fast local windowed LD ($r^2$) and LDSC-style LD scores directly from genotype data, and provides local, global, per-individual additive/non-additive, and pairwise interaction interpretability via [SHAP](https://arxiv.org/abs/1705.07874) and the Strube + LD-pooled variant interaction discovery (`vID`) pipeline.
+Key features:
+
+- **Hybrid linear + tree ensembles**: Combines linear models and gradient-boosted trees (CatBoost, LightGBM, XGBoost) with within-estimator CV fold replication (`sample_folds`), greedy LD clumping (`clump_r2`), out-of-fold evaluation (`oof_eval`), and NNLS model-type weighting (`type_weights`) with a tree weight floor (`min_tree_weight=0.01`).
+- **Native X-chromosome support**: Integrates X-chromosome variants alongside autosomes, including pseudoautosomal region (`include_par`) handling and pooled or per-sex dosage standardization (`x_standardize`).
+- **Decoupled SHAP explanation & fast exact `ObliviousShap`**: `model.explain()` runs on the entire cohort by default (streamed in chunks) to compute global main SHAP effects, exact pairwise SHAP interactions (CPU pair-CSR or CuPy GPU), per-individual additive vs. non-additive decomposition, and per-individual local SHAP—independent of `fit()` and `predict()`.
+- **Variant Interaction Discovery (`vID`)**: `model.get_vid_scores()` runs the unified LD-aware Strube fold and cross-estimator interaction discovery pipeline with marginal chi-square adjustment, Benjamini-Hochberg FDR control, and LD clumping.
+- **Biobank-scale training**: 2-bit packed `.bed` LRU caching, single-pass Numba per-fold scoring, automatic multi-GPU execution (`TrainConfig.devices="auto"`), and multi-node sharding (`GenoConfig.estimator_range` + `GenomenModel.merge_shards`).
 
 ## Installation
 
@@ -32,17 +38,17 @@ Install with optional dependency groups:
 
 ```bash
 # Development dependencies (black, isort, pytest, etc.)
-pip install genomen[dev]
+pip install "genomen[dev]"
 
-# GPU support (CUDA 12)
-pip install genomen[gpu]
+# GPU support (CUDA 12: PyTorch, RAPIDS cuML/cuDF, CuPy)
+pip install "genomen[gpu]"
 ```
 
 GenomEn also uses [PLINK](https://www.cog-genomics.org/plink/) for optional LD-block utilities. A Linux x86-64 binary is bundled at [assets/plink](assets/plink) and used automatically; if it doesn't work on your platform, install PLINK yourself and replace that file with your own executable.
 
 ## Quick Start
 
-The repo ships a small, fully-synthetic demo dataset (see [data/demo/](data/demo/)) so you can try GenomEn right away, without your own genotype data.
+The repo ships a small, fully-synthetic demo dataset (see [data/demo/](data/demo/)) so you can try GenomEn right away without your own genotype data.
 
 Point `.env` at the demo files:
 
@@ -58,7 +64,7 @@ BIM_PATH="data/demo/demo.bim"
 MASTER_PATH="data/demo/demo_master.phe"
 ```
 
-Then train and predict using the demo dataset's matching config ([docs/configs/demo.yml](docs/configs/demo.yml)):
+Then train, predict, explain, and run `vID` using the matching demo config ([docs/configs/demo.yml](docs/configs/demo.yml)):
 
 ```python
 import genomen.utils as utils
@@ -67,53 +73,71 @@ from genomen.model import GenomenModel
 
 utils.set_config_path("docs/configs/demo.yml")
 
-# Load and split data
+# 1. Load and split data
 dataset = DataSet()
 train_set, test_set, val_set = split(dataset, split_by_col=("split", ("train", "test", "val")))
 
-# Train model
+# 2. Train model (independent of SHAP / interaction computation)
 model = GenomenModel()
 model.fit(train_set, val_set)
 
-# Make predictions
+# 3. Predict on held-out individuals
 geno_preds, covar_preds, preds = model.predict(test_set)
-```
 
-Or equivalently, run the training script directly from the command line:
-
-```bash
-python docs/scripts/train.py --cfg_path=docs/configs/demo.yml
-```
-
-To use your own data, follow the [getting started guide](docs/notebooks/getting_started.md) and point `.env` / `config.yml` at your own PLINK files instead.
-
-### Variant Interaction Discovery (`vID`) and SHAP Explanation
-
-SHAP computation and interaction discovery are decoupled from `fit()` and `predict()`, and run on the entire cohort by default (streamed in chunks). To compute global main SHAP effects, pairwise SHAP interactions, per-individual decomposition, and LD-aware Strube vID scores (`chi2` marginal null adjustment, `min_fold_support=2`, `fdr=0.05`, `cis_r2=0.1`), set `ld_r2_window_kb` on `DataSetConfig` (plus `sample_folds` and `clump_r2` on `GenoConfig`), then call:
-
-```python
-# Global main SHAP, pairwise interactions, and optional per-individual decomposition (entire cohort by default)
+# 4. Explain: full-cohort global main SHAP, pairwise interactions, and decomposition
 explanation = model.explain(train_set, decompose=True)
 
-# Variant Interaction Discovery (vID): all scored pairs or only BH-significant pairs
+# 5. Variant Interaction Discovery (vID): all scored pairs or only BH-significant pairs
 all_vid_scores = model.get_vid_scores(only_significant=False, out_dir="artifacts/selection")
 sig_vid_scores = model.get_vid_scores(only_significant=True)
 
-# Per-individual local SHAP on a held-out split
-test_shap = model.explain(test_set, main_shap=False, interactions=False, local_shap=True)["local_shap"]
+# 6. Optional: per-individual local SHAP on held-out individuals
+test_shap = model.explain(
+    test_set, main_shap=False, interactions=False, local_shap=True
+)["local_shap"]
+```
+
+Or run the bundled CLI training script directly:
+
+```bash
+# Train and evaluate on test set
+python docs/scripts/train.py --cfg_path=docs/configs/demo.yml
+
+# Train, predict, explain, and run vID in one command
+python docs/scripts/train.py --cfg_path=docs/configs/demo.yml --explain=True --decompose=True --run_vid=True --out_dir=artifacts/demo_run
+```
+
+To use your own data, follow the [getting started guide](docs/notebooks/getting_started.md) and [training walkthrough](docs/notebooks/training_a_model.md), and point `.env` / `config.yml` at your own PLINK files.
+
+### Multi-GPU Training & Multi-Node Sharding
+
+On multi-GPU nodes (including SLURM jobs with `CUDA_VISIBLE_DEVICES`), set `backend: "gpu"` and `devices: "auto"` (or e.g. `devices: [0, 1, 2, 3]`) in `TrainConfig` to train independent estimator rounds in parallel across GPUs.
+
+For multi-node scaling across SLURM job arrays, fit disjoint `GenoConfig.estimator_range = (start, end)` slices and merge them into a single model:
+
+```python
+merged = GenomenModel.merge_shards([shard_0, shard_1, shard_2, shard_3])
 ```
 
 ### Simulating a trait
 
-To test GenomEn against a phenotype with known genetic/covariate architecture (instead of a real or demo trait), use [docs/scripts/simulate.py](docs/scripts/simulate.py). It simulates a binary or continuous phenotype from your genotype data with configurable heritability and genetic architecture, trains a model, and reports test-set performance:
+To test GenomEn against a phenotype with known additive + epistatic genetic architecture, use [docs/scripts/simulate.py](docs/scripts/simulate.py):
 
 ```bash
-python docs/scripts/simulate.py --cfg_path=docs/configs/demo_sim.yml --task=cls  # or --task=reg for a continuous trait
+# Continuous trait with SHAP explanation and vID discovery
+python docs/scripts/simulate.py --cfg_path=docs/configs/demo_sim.yml --task=reg --explain=True --run_vid=True
+
+# Binary trait
+python docs/scripts/simulate.py --cfg_path=docs/configs/demo_sim.yml --task=cls --explain=True --run_vid=True
 ```
 
 ## Documentation
 
-For detailed documentation, tutorials, and examples, please visit the [official documentation site](https://genomen-website.vercel.app/docs) or browse the local documentation in the [docs/](docs/) directory.
+For detailed documentation, tutorials, and examples, please visit the [official documentation site](https://genomen-website.vercel.app/docs) or browse the local guides in [docs/](docs/):
+
+- [Introduction to GenomEn](docs/notebooks/introduction_to_genomen.md)
+- [Getting Started](docs/notebooks/getting_started.md)
+- [Training, Explaining & vID Walkthrough](docs/notebooks/training_a_model.md)
 
 ## Citation
 

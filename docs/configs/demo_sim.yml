@@ -50,8 +50,8 @@ GenomenModelConfig:
       hyperparameters: {}
       balance_classes: false
     aggregator_config:
-      filter_strat: "top-p-percentile"  # "none", "positive", "geq-average", "top-p-percentile"
-      agg_strat: "mean"                 # "mean", "rank-mean", "loss-weighted-average"
+      filter_strat: "none"              # "none", "positive", "geq-average", "top-p-percentile"
+      agg_strat: "mean"                 # "mean", "rank-mean", "loss-weighted-average", "type-weighted"
       p: 0.75
       pos_thresh: null                  # auto-derived to 0.0 for regression
       temp: 0.05
