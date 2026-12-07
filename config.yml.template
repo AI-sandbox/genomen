@@ -55,12 +55,11 @@ GenomenModelConfig:
       hyperparameters: {}
       balance_classes: true
     aggregator_config:
-      filter_strat: "geq-average"   # "none", "positive", "geq-average", "top-p-percentile"
+      filter_strat: "geq-average"   # "none", "positive", "geq-average"
       filter_score: "agg"           # "agg" (hold-out) or "oof" (out-of-fold)
       agg_strat: "rank-mean"        # "mean", "rank-mean", "loss-weighted-average", "type-weighted"
       type_weights: "none"          # "none", "val", or "oof" (NNLS linear vs tree weights)
       min_tree_weight: 0.01         # lower bound on tree share when type_weights != "none"
-      p: 0.75
       temp: 0.05
 ---
 TrainConfig:

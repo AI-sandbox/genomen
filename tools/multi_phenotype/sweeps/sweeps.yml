@@ -43,7 +43,6 @@ GenomenModelConfig:
     aggregator_config:
       filter_strat: null # will be set during runtime
       agg_strat: null # will be set during runtime
-      p: null # will be set during runtime
       temp: 0.05
 ---
 TrainConfig:

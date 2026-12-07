@@ -85,7 +85,6 @@ GenomenModelConfig:
     aggregator_config:
       filter_strat: none
       agg_strat: mean
-      p: 0.7
       temp: 0.05
 ---
 TrainConfig:

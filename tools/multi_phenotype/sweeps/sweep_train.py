@@ -73,7 +73,6 @@ def update_config_with_wandb_params(wandb_config, task_id):
     genomen_model_config["geno_config"]["aggregator_config"] = {
         "filter_strat": wandb_config.filter_strat,
         "agg_strat": wandb_config.agg_strat,
-        "p": wandb_config.p,
     }
 
     use_resid = (

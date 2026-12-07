@@ -145,16 +145,12 @@ class GenoPreprocessingConfig:
 
 @dataclass
 class AggregatorConfig:
-    filter_strat: Literal["none", "positive", "geq-average", "top-p-percentile"] = field(
+    filter_strat: Literal["none", "positive", "geq-average"] = field(
         default="none",
         metadata={"help": "Method to filter models before aggregation"},
     )
     agg_strat: Literal["mean", "rank-mean", "loss-weighted-average", "type-weighted"] = field(
         default="mean", metadata={"help": "Method to aggregate predictions"}
-    )
-    p: float = field(
-        default=0.75,
-        metadata={"help": "Percentile threshold for top-p-percentile filtering"},
     )
     temp: float = field(
         default=0.05,
@@ -198,9 +194,6 @@ class AggregatorConfig:
     )
 
     def __post_init__(self):
-        if self.filter_strat == "positive" and self.p is None:
-            raise ValueError("Must provide a value for p when using positive filter")
-
         self.hold_out_neeeded = (
             self.filter_strat != "none" and self.filter_score != "oof"
         ) or self.agg_strat == "loss-weighted-average"

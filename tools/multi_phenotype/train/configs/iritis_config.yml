@@ -86,9 +86,8 @@ GenomenModelConfig:
           tree_method: hist
       balance_classes: true
     aggregator_config:
-      filter_strat: top-p-percentile
+      filter_strat: geq-average
       agg_strat: mean
-      p: 0.7
       temp: 0.05
 ---
 TrainConfig:

@@ -57,9 +57,6 @@ class GenoAggregator:
             case "geq-average":
                 threshold = np.nanmean(group_scores)
                 group_mask = group_scores >= threshold
-            case "top-p-percentile":
-                threshold = np.nanpercentile(group_scores, self.cfg.p * 100)
-                group_mask = group_scores >= threshold
 
         if not np.any(group_mask):
             self._logger.warning("No models passed the filtering criteria. Skipping filtering...")

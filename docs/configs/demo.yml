@@ -58,11 +58,10 @@ GenomenModelConfig:
           l2_leaf_reg: 10.0
       balance_classes: true
     aggregator_config:
-      filter_strat: "none"          # "none", "positive", "geq-average", "top-p-percentile"
+      filter_strat: "none"          # "none", "positive", "geq-average"
       agg_strat: "mean"             # "mean", "rank-mean", "loss-weighted-average", "type-weighted"
       type_weights: "oof"           # NNLS weights for linear vs tree members
       min_tree_weight: 0.01
-      p: 0.75
       temp: 0.05
 ---
 TrainConfig:

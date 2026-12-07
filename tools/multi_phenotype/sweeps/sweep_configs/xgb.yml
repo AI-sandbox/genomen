@@ -80,13 +80,10 @@ parameters:
     values: ["k_best"]
 
   filter_strat:
-    values: ["none", "top-p-percentile"]
+    values: ["none", "geq-average"]
 
   agg_strat:
     value: "mean"
-
-  p:
-    values: [0.25, 0.5, 0.75, 0.9]
 
   k_balance:
     values: [2, 3, 5]

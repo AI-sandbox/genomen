@@ -392,7 +392,7 @@ def test_oof_eval_type_weights_and_min_tree_weight_floor(tmp_path, monkeypatch):
     assert agg_default.type_weights == "none"
     assert agg_default.filter_score == "agg"
 
-    agg_oof_filter = AggregatorConfig(filter_strat="top-p-percentile", p=0.5, filter_score="oof")
+    agg_oof_filter = AggregatorConfig(filter_strat="geq-average", filter_score="oof")
     assert agg_oof_filter.hold_out_neeeded is False
 
     # 2. Direct unit test of min_tree_weight floor when NNLS assigns 0 to tree
