@@ -69,6 +69,49 @@ def add_simulation_alphas(
     return result
 
 
+def _compute_max_z_per_variant(
+    ann: pd.DataFrame,
+    d: pd.DataFrame,
+    value_col: str,
+    pos_i_col: str,
+    pos_j_col: str,
+) -> pd.Series:
+    """Compute per-variant max(clip(z, 0, None)) across both endpoints of pairs in `d`."""
+    z_vals = np.clip(pd.to_numeric(d[value_col], errors="coerce").to_numpy(dtype=float), 0.0, None)
+    if (
+        "variant_i" in d.columns
+        and "variant_j" in d.columns
+        and len(d) > 0
+        and ann.index.isin(
+            np.concatenate(
+                [
+                    d["variant_i"].to_numpy(dtype=np.int64),
+                    d["variant_j"].to_numpy(dtype=np.int64),
+                ]
+            )
+        ).any()
+    ):
+        long_z = pd.DataFrame(
+            {
+                "v": np.concatenate(
+                    [
+                        d["variant_i"].to_numpy(dtype=np.int64),
+                        d["variant_j"].to_numpy(dtype=np.int64),
+                    ]
+                ),
+                "z": np.concatenate([z_vals, z_vals]),
+            }
+        )
+        return long_z.groupby("v")["z"].max().reindex(ann.index).fillna(0.0)
+
+    # Fallback: match by normalized (_chr, position) key
+    keys_i = list(zip(d["_chr_i"], d[pos_i_col].round().astype(int)))
+    keys_j = list(zip(d["_chr_j"], d[pos_j_col].round().astype(int)))
+    long_z = pd.DataFrame({"k": keys_i + keys_j, "z": np.concatenate([z_vals, z_vals])})
+    max_by_key = long_z.groupby("k")["z"].max()
+    return ann["_variant_key"].map(max_by_key).fillna(0.0)
+
+
 def plot_genome_manhattan_diff_with_interactions(
     ann_df: pd.DataFrame,
     inter_df: pd.DataFrame,
@@ -118,8 +161,8 @@ def plot_genome_manhattan_diff_with_interactions(
     inter_on_top: bool = False,
     fontsize: int = 13,
     cmap: str = "RdBu_r",
-    unsigned: bool = False,
-    bin_agg: Literal["mean", "max"] = "mean",
+    unsigned: Optional[bool] = None,
+    bin_agg: Optional[Literal["mean", "max"]] = None,
     chrom_label_offset: float = 2.2,
     color_pairs_by_additive: bool = False,
     pair_add_color: str = "green",
@@ -133,7 +176,7 @@ def plot_genome_manhattan_diff_with_interactions(
     show_x_axis: bool = True,
     chrom_label_every: int = 1,
     pos_tick_mb: Optional[float] = None,
-    y_label_diff: str = "|SHAP_nonlinear| − |SHAP_linear|",
+    y_label_diff: Optional[str] = None,
     manhattan_symlog: bool = False,
     manhattan_log_base: float = 10.0,
     manhattan_linthresh: float = 1e-3,
@@ -179,8 +222,19 @@ def plot_genome_manhattan_diff_with_interactions(
             )
         return order_all[i0 : i1 + 1]
 
+    is_vid_z = value_col in ("z", "vid_z")
+    use_max_z = manhattan_col == "max_z" or (manhattan_col is None and is_vid_z)
+    if unsigned is None:
+        unsigned = value_col in ("z", "vid_z", "interact_values_rms", "interact_values_abs")
+    if bin_agg is None:
+        bin_agg = "max" if is_vid_z else "mean"
+    if y_label_diff is None:
+        y_label_diff = "Max vID z" if use_max_z else "|SHAP_nonlinear| − |SHAP_linear|"
+
     ann_cols = [chr_col, pos_col]
-    if manhattan_col:
+    if use_max_z:
+        pass
+    elif manhattan_col:
         ann_cols.append(manhattan_col)
     else:
         ann_cols.extend([shap_col, linear_shap_col])
@@ -191,15 +245,19 @@ def plot_genome_manhattan_diff_with_interactions(
     ann = ann_df[list(dict.fromkeys(ann_cols))].copy()
     ann["_chr"] = ann[chr_col].map(_norm_chr)
     ann[pos_col] = pd.to_numeric(ann[pos_col], errors="coerce")
-    ann["delta_shap"] = (
-        ann[manhattan_col] if manhattan_col else ann[shap_col].abs() - ann[linear_shap_col].abs()
-    )
+    if not use_max_z:
+        ann["delta_shap"] = (
+            ann[manhattan_col]
+            if manhattan_col
+            else ann[shap_col].abs() - ann[linear_shap_col].abs()
+        )
     if plot_beta:
         ann[beta_col] = pd.to_numeric(ann[beta_col], errors="coerce").fillna(0.0)
         ann["_has_beta"] = ann[beta_col] != 0.0
     else:
         ann["_has_beta"] = False
-    ann = ann.dropna(subset=[pos_col, "delta_shap", "_chr"])
+    drop_subset = [pos_col, "_chr"] if use_max_z else [pos_col, "delta_shap", "_chr"]
+    ann = ann.dropna(subset=drop_subset)
     if ann.empty:
         raise ValueError("No variants found in annotation dataframe.")
 
@@ -291,6 +349,12 @@ def plot_genome_manhattan_diff_with_interactions(
         same_chr = d["_chr_i"] == d["_chr_j"]
         dist_bp = (d[pos_i_col] - d[pos_j_col]).abs()
         d = d[~(same_chr & (dist_bp < window_bp))].copy()
+
+    if is_vid_z:
+        d[value_col] = np.clip(d[value_col].to_numpy(dtype=float), 0.0, None)
+
+    if use_max_z:
+        ann["delta_shap"] = _compute_max_z_per_variant(ann, d, value_col, pos_i_col, pos_j_col)
 
     if shap_diff_filter and not d.empty:
         _shap_diff_bp = shap_diff_kb * 1_000
@@ -632,6 +696,8 @@ def plot_genome_manhattan_diff_with_interactions(
     ax_man.set_xlim(0.0, total_mb)
     if manhattan_symlog:
         ax_man.set_yscale("symlog", base=manhattan_log_base, linthresh=manhattan_linthresh)
+    elif use_max_z:
+        ax_man.set_ylim(bottom=0.0)
     for bp in boundaries_bp[1:-1]:
         ax_man.axvline(bp / 1e6, color="gray", lw=0.4, alpha=0.4, zorder=0)
 
@@ -741,9 +807,10 @@ def _append_missing_causal_pairs(inter: pd.DataFrame, meta: dict) -> pd.DataFram
 
 def main(
     run_dir: str,
-    value_col: str = "interact_values_rms",
+    value_col: str | None = None,
     out: str | None = None,
     window_bp: int = 1_000_000,
+    apply_same_chr_distance_filter: bool = True,
     inter_value_scale: Literal["linear", "log1p", "sqrt"] = "linear",
     show_colorbar: bool = True,
     fontsize: int = 13,
@@ -757,22 +824,23 @@ def main(
     ann_p = run_p / "annotation" if (run_p / "annotation").exists() else run_p
     ann = pd.read_parquet(ann_p / "annotation_df.parquet")
 
-    if value_col == "vid_z" and (run_p / "selection" / "pairs_all.parquet").exists():
-        inter = pd.read_parquet(run_p / "selection" / "pairs_all.parquet").rename(
-            columns={"z": "vid_z"}
-        )
-        inter["vid_z"] = np.clip(inter["vid_z"].to_numpy(dtype=float), 0.0, None)
-        long_z = pd.concat(
-            [
-                inter[["variant_i", "vid_z"]].rename(columns={"variant_i": "v"}),
-                inter[["variant_j", "vid_z"]].rename(columns={"variant_j": "v"}),
-            ]
-        )
-        ann["snp_vid_z"] = long_z.groupby("v")["vid_z"].max().reindex(ann.index).fillna(0.0)
-        man_col, man_label = "snp_vid_z", "Best pair vID z"
+    pairs_all_path = run_p / "selection" / "pairs_all.parquet"
+    if value_col is None:
+        value_col = "vid_z" if pairs_all_path.exists() else "interact_values_rms"
+
+    if value_col in ("vid_z", "z") and pairs_all_path.exists():
+        inter = pd.read_parquet(pairs_all_path)
+        if value_col == "vid_z" and "z" in inter.columns:
+            inter = inter.rename(columns={"z": "vid_z"})
+        man_col, man_label, cb_label, bin_agg = "max_z", "Max vID z", "vID z", "max"
     else:
         inter = pd.read_parquet(ann_p / "interactions.parquet")
-        man_col, man_label = None, "|SHAP_nonlinear| − |SHAP_linear|"
+        man_col, man_label, cb_label, bin_agg = (
+            None,
+            "|SHAP_nonlinear| − |SHAP_linear|",
+            value_col,
+            "mean",
+        )
 
     shap_col = (
         "shap_values_nonlinear_abs" if "shap_values_nonlinear_abs" in ann else "shap_values_abs"
@@ -802,17 +870,19 @@ def main(
         value_col=value_col,
         plot_alpha=has_sim,
         plot_beta=has_sim,
+        apply_same_chr_distance_filter=apply_same_chr_distance_filter,
         window_bp=window_bp,
         inter_value_scale=inter_value_scale,
         show_colorbar=show_colorbar,
         fontsize=fontsize,
         figsize=figsize,
-        colorbar_label=value_col,
+        colorbar_label=cb_label,
         save=True,
         savepath=out_path,
         chrom_label_every=chrom_label_every,
         inter_on_top=inter_on_top,
-        unsigned=value_col in ("vid_z", "interact_values_rms", "interact_values_abs"),
+        unsigned=value_col in ("z", "vid_z", "interact_values_rms", "interact_values_abs"),
+        bin_agg=bin_agg,
         color_pairs_by_additive=has_sim,
         alpha_manhattan_color="orange",
         alpha_beta_marker="^",
