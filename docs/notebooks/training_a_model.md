@@ -19,7 +19,7 @@ GenomEn uses a multi-document YAML configuration split into five modular section
 - **`GenomenModelConfig`**: Covariate model (`residualization` or `predictive`) and genomic ensemble (`n_estimators`, `sample_folds`, `clump_r2`, `oof_eval`, preprocessing/feature selection, weak estimator models, and aggregator settings including `type_weights` and `min_tree_weight`).
 - **`TrainConfig`**: Compute backend (`"cpu"` or `"gpu"`), automatic multi-GPU selection (`devices: "auto"`), `batch_size`, `n_jobs`, `ram_mb`, scoring metric, early stopping patience, seed, and artifact saving.
 - **`ExplainConfig`** *(optional)*: Controls `model.explain()` — global main SHAP (`main_shap`), pairwise tree interactions (`interactions`), per-individual additive/non-additive decomposition (`decompose`), per-individual local SHAP (`local_shap`), cohort size (`n_samples: null` runs on the entire cohort in `chunk_size` chunks), and device (`"cpu"` or `"gpu"`).
-- **`VidConfig`** *(optional)*: Controls `model.get_vid_scores()` — marginal null adjustment (`"chi2"` or `"chi2_poly"`), BH FDR threshold (`fdr`), LD tag/cis/clump thresholds, `min_fold_support`, and `only_significant`.
+- **`VidConfig`** *(optional)*: Controls `model.get_vid_scores()` — marginal null adjustment (`"chi2"` or `"chi2_poly"`), BH FDR threshold (`fdr`), LD tag/cis thresholds, `min_fold_support`, and `only_significant`.
 
 Point GenomEn to the demo configuration file:
 
@@ -129,7 +129,7 @@ print(all_vid_scores[["track", "snp_i", "snp_j", "z", "p_null", "q_bh", "sig"]].
 sig_vid_scores = model.get_vid_scores(only_significant=True)
 print(f"BH-significant pairs: {len(sig_vid_scores)}")
 
-# Summary diagnostics and LD-clumped lead tables are stored on model.vid_summary / model.vid_result
+# Summary diagnostics and full vID result tables are stored on model.vid_summary / model.vid_result
 print("vID summary:", model.vid_summary)
 ```
 

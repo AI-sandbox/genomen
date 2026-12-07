@@ -291,10 +291,6 @@ class VidConfig(BaseConfig):
         default=0.1,
         metadata={"help": "LD r^2 threshold for routing same-chromosome pairs to the cis track."},
     )
-    clump_r2: float = field(
-        default=0.1,
-        metadata={"help": "Post-BH LD clumping threshold."},
-    )
     bh_scope: Literal["track", "all"] = field(
         default="track",
         metadata={"help": "Apply BH per track ('track') or jointly ('all')."},

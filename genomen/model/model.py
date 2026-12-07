@@ -381,7 +381,6 @@ class GenomenModel:
         ld_r2_tag: float | None = None,
         min_fold_support: int | None = None,
         cis_r2: float | None = None,
-        clump_r2: float | None = None,
         bh_scope: Literal["track", "all"] | None = None,
         return_details: bool = False,
     ) -> pd.DataFrame | dict:
@@ -413,7 +412,6 @@ class GenomenModel:
             "ld_r2_tag": ld_r2_tag,
             "min_fold_support": min_fold_support,
             "cis_r2": cis_r2,
-            "clump_r2": clump_r2,
             "bh_scope": bh_scope,
             "only_significant": only_significant,
         }
@@ -465,7 +463,6 @@ class GenomenModel:
             ld_r2_tag=vcfg.ld_r2_tag,
             min_fold_support=vcfg.min_fold_support,
             cis_r2=vcfg.cis_r2,
-            clump_r2=vcfg.clump_r2,
             bh_scope=vcfg.bh_scope,
             out_dir=out_dir,
         )

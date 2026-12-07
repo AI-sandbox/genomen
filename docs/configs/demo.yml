@@ -92,6 +92,5 @@ VidConfig:
   ld_r2_tag: 0.5
   min_fold_support: 2
   cis_r2: 0.1
-  clump_r2: 0.1
   bh_scope: "track"
   only_significant: false

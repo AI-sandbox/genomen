@@ -1,4 +1,4 @@
-"""Numba-accelerated kernels for Variant Interaction Discovery (vID) LD matching, eligibility, and clumping."""
+"""Numba-accelerated kernels for Variant Interaction Discovery (vID) LD matching and eligibility."""
 
 from __future__ import annotations
 
@@ -671,94 +671,6 @@ if _HAS_NUMBA:
                             break
             counts[r] = valid_e
         return counts
-
-    @njit(cache=True)
-    def _same_locus_numba(
-        v1: np.int64,
-        c1: np.int32,
-        p1: np.int64,
-        v2: np.int64,
-        c2: np.int32,
-        p2: np.int64,
-        adj_ptr: np.ndarray,
-        adj_dst: np.ndarray,
-        h_bp: float,
-    ) -> bool:
-        if v1 == v2:
-            return True
-        if h_bp > 0.0 and c1 == c2:
-            diff = p1 - p2
-            if diff < 0:
-                diff = -diff
-            if diff <= h_bp:
-                return True
-        st = adj_ptr[v1]
-        en = adj_ptr[v1 + 1]
-        if st < en:
-            return _bsearch_i64(adj_dst, st, en, v2) >= 0
-        return False
-
-    @njit(cache=True)
-    def _numba_clump_pairs(
-        vi_loc: np.ndarray,
-        vj_loc: np.ndarray,
-        ci: np.ndarray,
-        cj: np.ndarray,
-        pi: np.ndarray,
-        pj: np.ndarray,
-        adj_ptr: np.ndarray,
-        adj_dst: np.ndarray,
-        h_bp: float,
-    ):
-        n = len(vi_loc)
-        kept_rows = np.empty(n, dtype=np.int64)
-        kept_vi = np.empty(n, dtype=np.int64)
-        kept_vj = np.empty(n, dtype=np.int64)
-        kept_ci = np.empty(n, dtype=np.int32)
-        kept_cj = np.empty(n, dtype=np.int32)
-        kept_pi = np.empty(n, dtype=np.int64)
-        kept_pj = np.empty(n, dtype=np.int64)
-        absorbed = np.zeros(n, dtype=np.int64)
-        n_kept = np.int64(0)
-
-        for idx in range(n):
-            v_i = vi_loc[idx]
-            c_i = ci[idx]
-            p_i = pi[idx]
-            v_j = vj_loc[idx]
-            c_j = cj[idx]
-            p_j = pj[idx]
-            hit = np.int64(-1)
-            for k in range(n_kept):
-                qv_i = kept_vi[k]
-                qc_i = kept_ci[k]
-                qp_i = kept_pi[k]
-                qv_j = kept_vj[k]
-                qc_j = kept_cj[k]
-                qp_j = kept_pj[k]
-                if (
-                    _same_locus_numba(v_i, c_i, p_i, qv_i, qc_i, qp_i, adj_ptr, adj_dst, h_bp)
-                    and _same_locus_numba(v_j, c_j, p_j, qv_j, qc_j, qp_j, adj_ptr, adj_dst, h_bp)
-                ) or (
-                    _same_locus_numba(v_i, c_i, p_i, qv_j, qc_j, qp_j, adj_ptr, adj_dst, h_bp)
-                    and _same_locus_numba(v_j, c_j, p_j, qv_i, qc_i, qp_i, adj_ptr, adj_dst, h_bp)
-                ):
-                    hit = k
-                    break
-            if hit < 0:
-                kept_rows[n_kept] = idx
-                kept_vi[n_kept] = v_i
-                kept_vj[n_kept] = v_j
-                kept_ci[n_kept] = c_i
-                kept_cj[n_kept] = c_j
-                kept_pi[n_kept] = p_i
-                kept_pj[n_kept] = p_j
-                absorbed[n_kept] = 1
-                n_kept += 1
-            else:
-                absorbed[hit] += 1
-
-        return kept_rows[:n_kept], absorbed[:n_kept]
 
 
 def build_sorted_unique_csr(

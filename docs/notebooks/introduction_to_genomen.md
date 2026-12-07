@@ -15,7 +15,7 @@ Key capabilities of GenomEn:
 - **Hybrid linear + non-linear ensembling**: Combines linear models and gradient-boosted trees (CatBoost, LightGBM, XGBoost) with optional out-of-fold evaluation (`oof_eval`) and NNLS model-type weighting (`type_weights`) with a tree weight floor (`min_tree_weight`).
 - **Native X-chromosome support**: Integrates X-chromosome variants alongside autosomes, including pseudoautosomal region (PAR) handling and pooled or per-sex dosage standardization.
 - **Fast, exact SHAP & interaction interpretability (`explain()`)**: Computes full-cohort global main SHAP values, exact pairwise tree SHAP interactions (via fast pair-CSR `ObliviousShap` on CPU or GPU), per-individual additive vs. non-additive decomposition, and per-individual local SHAP values—all completely decoupled from `fit()` and `predict()`.
-- **Variant Interaction Discovery (`get_vid_scores()`)**: Runs the unified LD-aware Strube fold and cross-estimator interaction discovery (`vID`) pipeline with marginal chi-square adjustment, Benjamini-Hochberg FDR control, and LD clumping.
+- **Variant Interaction Discovery (`get_vid_scores()`)**: Runs the unified LD-aware Strube fold and cross-estimator interaction discovery (`vID`) pipeline with marginal chi-square adjustment and Benjamini-Hochberg FDR control.
 - **Biobank-scale performance**: 2-bit packed `.bed` LRU caching, single-pass Numba per-fold variant scoring, automatic multi-GPU training (`devices="auto"`), and multi-node estimator sharding (`estimator_range` + `GenomenModel.merge_shards`).
 
 ## The GenomEn Python package

@@ -7,8 +7,7 @@ Implements the four-stage vID calibration pipeline for tree-ensemble SHAP intera
 3. Cross-estimator LD-aware Strube pooling using the same matcher and 3-tier null correlation rule
    (`links_null` -> `exact_pooled` -> fixed prior), normalized over estimators with at least
    `min_fold_support` panel-eligible folds (`E_ij`, `rho_est`).
-4. LD-based cis/trans track routing (`r^2 > cis_r2` or `< cis_kb`), Benjamini-Hochberg FDR (`q = 0.05`),
-   and LD clumping (`r^2 >= 0.1` or `<= 250 kb`).
+4. LD-based cis/trans track routing (`r^2 > cis_r2` or `< cis_kb`) and Benjamini-Hochberg FDR (`q = 0.05`).
 """
 
 from __future__ import annotations
@@ -32,7 +31,6 @@ if _HAS_NUMBA:
         _numba_both_bits,
         _numba_build_proxy_matches,
         _numba_cis_disjoint_fix_bits,
-        _numba_clump_pairs,
         _numba_count_multifold_elig,
         _numba_extract_exact_tuples,
         _numba_greedy_group,
@@ -1277,97 +1275,6 @@ def pool_estimators_ld(
     return out, float(rho_est), info
 
 
-def clump_pairs_ld(
-    tbl: pd.DataFrame,
-    ld_tbl: LDTable,
-    *,
-    clump_r2: float = 0.1,
-    clump_kb: float = 250.0,
-) -> pd.DataFrame:
-    """Greedy LD-aware locus clumping of pair calls in decreasing `z` order."""
-    if tbl.empty:
-        return tbl.assign(n_support=pd.Series(dtype=np.int64))
-
-    ordered = tbl.sort_values("z", ascending=False, kind="stable").reset_index(drop=True)
-    vi_arr = ordered["variant_i"].to_numpy(np.int64)
-    vj_arr = ordered["variant_j"].to_numpy(np.int64)
-    V = np.unique(np.r_[vi_arr, vj_arr])
-    h_bp = float(clump_kb) * 1000.0
-
-    if _HAS_NUMBA:
-        if clump_r2 > 0.0 and len(V) > 1:
-            a_ld, b_ld, _ = ld_tbl.pairs_among(V, clump_r2)
-            ai = np.searchsorted(V, a_ld).astype(np.int64, copy=False)
-            bi = np.searchsorted(V, b_ld).astype(np.int64, copy=False)
-            adj_ptr, adj_dst = build_sorted_unique_csr(len(V), ai, bi, include_self=False)
-        else:
-            adj_ptr = np.zeros(len(V) + 1, dtype=np.int64)
-            adj_dst = np.empty(0, dtype=np.int64)
-
-        vi_loc = np.searchsorted(V, vi_arr).astype(np.int64, copy=False)
-        vj_loc = np.searchsorted(V, vj_arr).astype(np.int64, copy=False)
-        all_chrs = pd.concat(
-            [ordered["chr_i"].astype(str), ordered["chr_j"].astype(str)], ignore_index=True
-        )
-        chr_codes, _ = pd.factorize(all_chrs, sort=False)
-        n_ord = len(ordered)
-        ci_arr = chr_codes[:n_ord].astype(np.int32, copy=False)
-        cj_arr = chr_codes[n_ord:].astype(np.int32, copy=False)
-        pi_arr = ordered["pos_i"].to_numpy(np.int64)
-        pj_arr = ordered["pos_j"].to_numpy(np.int64)
-
-        kept_rows, absorbed = _numba_clump_pairs(
-            vi_loc, vj_loc, ci_arr, cj_arr, pi_arr, pj_arr, adj_ptr, adj_dst, h_bp
-        )
-        out = ordered.iloc[kept_rows].reset_index(drop=True).copy()
-        out["n_support"] = absorbed
-        return out
-
-    adj: dict[int, set[int]] = {int(v): {int(v)} for v in V}
-    if clump_r2 > 0.0 and len(V) > 1:
-        a_ld, b_ld, _ = ld_tbl.pairs_among(V, clump_r2)
-        for u, v in zip(a_ld.tolist(), b_ld.tolist()):
-            adj[int(u)].add(int(v))
-            adj[int(v)].add(int(u))
-
-    def _same_locus(v1: int, c1: str, p1: int, v2: int, c2: str, p2: int) -> bool:
-        if v2 in adj.get(v1, ()):
-            return True
-        return h_bp > 0.0 and c1 == c2 and abs(p1 - p2) <= h_bp
-
-    kept_rows_py = []
-    kept_meta: list[tuple[int, str, int, int, str, int]] = []
-    absorbed_py: list[int] = []
-
-    ci_s = ordered["chr_i"].astype(str).to_numpy()
-    cj_s = ordered["chr_j"].astype(str).to_numpy()
-    pi_arr = ordered["pos_i"].to_numpy(np.int64)
-    pj_arr = ordered["pos_j"].to_numpy(np.int64)
-
-    for idx in range(len(ordered)):
-        vi, ci, pi = int(vi_arr[idx]), str(ci_s[idx]), int(pi_arr[idx])
-        vj, cj, pj = int(vj_arr[idx]), str(cj_s[idx]), int(pj_arr[idx])
-        hit = None
-        for k, (qvi, qci, qpi, qvj, qcj, qpj) in enumerate(kept_meta):
-            if (
-                _same_locus(vi, ci, pi, qvi, qci, qpi) and _same_locus(vj, cj, pj, qvj, qcj, qpj)
-            ) or (
-                _same_locus(vi, ci, pi, qvj, qcj, qpj) and _same_locus(vj, cj, pj, qvi, qci, qpi)
-            ):
-                hit = k
-                break
-        if hit is None:
-            kept_rows_py.append(idx)
-            kept_meta.append((vi, ci, pi, vj, cj, pj))
-            absorbed_py.append(1)
-        else:
-            absorbed_py[hit] += 1
-
-    out = ordered.iloc[kept_rows_py].reset_index(drop=True).copy()
-    out["n_support"] = np.asarray(absorbed_py, dtype=np.int64)
-    return out
-
-
 def select_interactions_from_tables(
     member_interactions: pd.DataFrame,
     member_variants: pd.DataFrame,
@@ -1383,8 +1290,6 @@ def select_interactions_from_tables(
     min_fold_support: int = 2,
     cis_r2: float = 0.1,
     cis_kb: float = 250.0,
-    clump_r2: float = 0.1,
-    clump_kb: float = 250.0,
     bh_scope: Literal["track", "all"] = "track",
     top_k_columns: int = 300,
     out_dir: str | Path | None = None,
@@ -1454,16 +1359,12 @@ def select_interactions_from_tables(
             "ld_r2_tag": float(ld_r2_tag),
             "cis_r2": float(cis_r2),
             "cis_kb": float(cis_kb),
-            "clump_r2": float(clump_r2),
-            "clump_kb": float(clump_kb),
             "fdr": float(fdr),
             "bh_scope": bh_scope,
             "n_tests_trans": 0,
             "n_tests_cis": 0,
             "n_sig_trans": 0,
             "n_sig_cis": 0,
-            "n_lead_trans": 0,
-            "n_lead_cis": 0,
             "count_rule_a": 0,
             "n_hc": 0,
         }
@@ -1516,25 +1417,15 @@ def select_interactions_from_tables(
             t.loc[m, "sig"] = _bh_mask(p_sub, fdr)
             t.loc[m, "q_bh"] = stats.false_discovery_control(p_sub, method="bh")
 
-    sig = t[t["sig"]].copy()
-    if len(sig) > 0:
-        clumped_tracks = [
-            clump_pairs_ld(sig[sig["track"] == tr], ld_tbl, clump_r2=clump_r2, clump_kb=clump_kb)
-            for tr in ("trans", "cis")
-            if (sig["track"] == tr).any()
-        ]
-        hc = pd.concat(clumped_tracks, ignore_index=True)
-    else:
-        hc = sig.assign(n_support=pd.Series(dtype=np.int64))
-
-    hc_ld = hc[hc["track"] == "trans"].reset_index(drop=True) if len(hc) > 0 else hc.copy()
-    trans_cand = t[t["track"] == "trans"].sort_values("z", ascending=False, kind="stable")
-    columns = clump_pairs_ld(
-        trans_cand.head(max(20 * int(top_k_columns), 1000)),
-        ld_tbl,
-        clump_r2=clump_r2,
-        clump_kb=clump_kb,
-    ).head(int(top_k_columns))
+    sig = t[t["sig"]].sort_values("z", ascending=False, kind="stable").reset_index(drop=True)
+    hc = sig.copy()
+    hc_ld = sig[sig["track"] == "trans"].reset_index(drop=True) if len(sig) > 0 else sig.copy()
+    columns = (
+        t[t["track"] == "trans"]
+        .sort_values("z", ascending=False, kind="stable")
+        .head(int(top_k_columns))
+        .reset_index(drop=True)
+    )
 
     summary = {
         "adjustment": adjustment,
@@ -1546,16 +1437,12 @@ def select_interactions_from_tables(
         "ld_r2_tag": float(ld_r2_tag),
         "cis_r2": float(cis_r2),
         "cis_kb": float(cis_kb),
-        "clump_r2": float(clump_r2),
-        "clump_kb": float(clump_kb),
         "bh_scope": bh_scope,
         "fdr": float(fdr),
         "n_tests_trans": int((t["track"] == "trans").sum()),
         "n_tests_cis": int((t["track"] == "cis").sum()),
         "n_sig_trans": int((t["sig"] & (t["track"] == "trans")).sum()),
         "n_sig_cis": int((t["sig"] & (t["track"] == "cis")).sum()),
-        "n_lead_trans": int(len(hc_ld)),
-        "n_lead_cis": int((hc["track"] == "cis").sum()) if len(hc) > 0 else 0,
         "count_rule_a": int(len(hc_ld)),
         "n_hc": int(len(sig)),
         "min_p_trans": (
@@ -1595,7 +1482,6 @@ def select_interactions_from_tables(
             "n_eligible",
             "n_folds",
             "n_eligible_folds",
-            "n_support",
             "pair_r2",
             "cis",
             "ests",
@@ -1633,8 +1519,6 @@ def select_interactions(
     min_fold_support: int = 2,
     cis_r2: float = 0.1,
     cis_kb: float = 250.0,
-    clump_r2: float = 0.1,
-    clump_kb: float = 250.0,
     bh_scope: Literal["track", "all"] = "track",
     top_k_columns: int = 300,
     out_name: str = "selection",
@@ -1676,8 +1560,6 @@ def select_interactions(
         min_fold_support=min_fold_support,
         cis_r2=cis_r2,
         cis_kb=cis_kb,
-        clump_r2=clump_r2,
-        clump_kb=clump_kb,
         bh_scope=bh_scope,
         top_k_columns=top_k_columns,
         out_dir=run_path / out_name,

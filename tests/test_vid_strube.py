@@ -9,7 +9,6 @@ from genomen.model.geno.vid import (
     adjust_chi2,
     adjust_chi2_poly,
     chi2_from_neglogp,
-    clump_pairs_ld,
     fold_combine_strube,
     pool_estimators_ld,
     select_interactions_from_tables,
@@ -352,22 +351,10 @@ def test_pool_estimators_ld_panel_eligible_denominator_and_tracks(tmp_path):
         (res_e2e["pairs_all"]["variant_i"] == 8) & (res_e2e["pairs_all"]["variant_j"] == 9)
     ].iloc[0]
     assert row89["track"] == "cis"
-
-    # Verify clump_pairs_ld collapses (2, 10) and (3, 10) when r^2(2, 3) >= 0.1
-    cand = pd.DataFrame(
-        {
-            "variant_i": [2, 3],
-            "variant_j": [10, 10],
-            "chr_i": ["1", "1"],
-            "chr_j": ["4", "4"],
-            "pos_i": [800_000, 820_000],
-            "pos_j": [100_000, 100_000],
-            "z": [5.5, 4.8],
-        }
-    )
-    clumped = clump_pairs_ld(cand, ld_tbl, clump_r2=0.1, clump_kb=0.0)
-    assert len(clumped) == 1
-    assert int(clumped.iloc[0]["n_support"]) == 2
+    assert len(res_e2e["pairs_hc"]) == len(res_e2e["pairs_sig"])
+    assert len(res_e2e["pairs_hc_ld"]) == int(
+        (res_e2e["pairs_sig"]["track"] == "trans").sum()
+    ) if len(res_e2e["pairs_sig"]) > 0 else len(res_e2e["pairs_hc_ld"]) == 0
 
 
 def test_pool_estimators_ld_requires_min_two_eligible_folds(tmp_path):
@@ -486,4 +473,3 @@ def test_vid_numba_matches_python_fallback_exact(tmp_path, monkeypatch):
             cf, cr = fast["pairs_columns"], ref["pairs_columns"]
             assert np.array_equal(cf["variant_i"].to_numpy(), cr["variant_i"].to_numpy())
             assert np.array_equal(cf["variant_j"].to_numpy(), cr["variant_j"].to_numpy())
-            assert np.array_equal(cf["n_support"].to_numpy(), cr["n_support"].to_numpy())
