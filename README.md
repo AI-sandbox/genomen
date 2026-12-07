@@ -16,15 +16,7 @@
 
 ## Overview
 
-Genomic Ensembling (GenomEn) is an ensemble framework for genotype-to-phenotype prediction that combines linear and non-linear estimators to capture gene-gene interactions often overlooked by traditional polygenic risk score (PRS) methods.
-
-Key features:
-
-- **Hybrid linear + tree ensembles**: Combines linear models and gradient-boosted trees (CatBoost, LightGBM, XGBoost) with within-estimator CV fold replication (`sample_folds`), greedy LD clumping (`clump_r2`), out-of-fold evaluation (`oof_eval`), and NNLS model-type weighting (`type_weights`) with a tree weight floor (`min_tree_weight=0.01`).
-- **Native X-chromosome support**: Integrates X-chromosome variants alongside autosomes, including pseudoautosomal region (`include_par`) handling and pooled or per-sex dosage standardization (`x_standardize`).
-- **Decoupled SHAP explanation & fast exact `ObliviousShap`**: `model.explain()` runs on the entire cohort by default (streamed in chunks) to compute global main SHAP effects, exact pairwise SHAP interactions (CPU pair-CSR or CuPy GPU), per-individual additive vs. non-additive decomposition, and per-individual local SHAP—independent of `fit()` and `predict()`.
-- **Variant Interaction Discovery (`vID`)**: `model.get_vid_scores()` runs the unified LD-aware Strube fold and cross-estimator interaction discovery pipeline with marginal chi-square adjustment, Benjamini-Hochberg FDR control, and LD clumping.
-- **Biobank-scale training**: 2-bit packed `.bed` LRU caching, single-pass Numba per-fold scoring, automatic multi-GPU execution (`TrainConfig.devices="auto"`), and multi-node sharding (`GenoConfig.estimator_range` + `GenomenModel.merge_shards`).
+Genomic Ensembling (GenomEn) is an ensemble framework for genotype-to-phenotype prediction that combines linear and non-linear estimators to capture non-additive interactions often overlooked by traditional polygenic risk score (PRS) methods. Unlike many other methods, GenomEn natively integrates X-chromosomal variants.
 
 ## Installation
 
@@ -48,7 +40,7 @@ GenomEn also uses [PLINK](https://www.cog-genomics.org/plink/) for optional LD-b
 
 ## Quick Start
 
-The repo ships a small, fully-synthetic demo dataset (see [data/demo/](data/demo/)) so you can try GenomEn right away without your own genotype data.
+This repo includes a small, synthetic demo dataset (see [data/demo/](data/demo/)) so you can try GenomEn right away.
 
 Point `.env` at the demo files:
 
@@ -82,13 +74,12 @@ model = GenomenModel()
 model.fit(train_set, val_set)
 
 # 3. Predict on held-out individuals
-geno_preds, covar_preds, preds = model.predict(test_set)
+geno_preds, covar_preds, geno_covar_preds = model.predict(test_set)
 
 # 4. Explain: full-cohort global main SHAP, pairwise interactions, and decomposition
 explanation = model.explain(train_set, decompose=True)
 
 # 5. Variant Interaction Discovery (vID): all scored pairs or only BH-significant pairs
-all_vid_scores = model.get_vid_scores(only_significant=False, out_dir="artifacts/selection")
 sig_vid_scores = model.get_vid_scores(only_significant=True)
 
 # 6. Optional: per-individual local SHAP on held-out individuals
@@ -97,7 +88,7 @@ test_shap = model.explain(
 )["local_shap"]
 ```
 
-Or run the bundled CLI training script directly:
+Or run the training script directly in the CLI:
 
 ```bash
 # Train and evaluate on test set
@@ -121,14 +112,14 @@ merged = GenomenModel.merge_shards([shard_0, shard_1, shard_2, shard_3])
 
 ### Simulating a trait
 
-To test GenomEn against a phenotype with known additive + epistatic genetic architecture, use [docs/scripts/simulate.py](docs/scripts/simulate.py):
+To test GenomEn against a simulated phenotype with a given additive + epistatic genetic architecture, use [tools/simulations/simulate.py](tools/simulations/simulate.py):
 
 ```bash
 # Continuous trait with SHAP explanation and vID discovery
-python docs/scripts/simulate.py --cfg_path=docs/configs/demo_sim.yml --task=reg --explain=True --run_vid=True
+python tools/simulations/simulate.py --cfg_path=tools/simulations/configs/demo_sim.yml --task=reg --explain=True --run_vid=True
 
 # Binary trait
-python docs/scripts/simulate.py --cfg_path=docs/configs/demo_sim.yml --task=cls --explain=True --run_vid=True
+python tools/simulations/simulate.py --cfg_path=tools/simulations/configs/demo_sim.yml --task=cls --explain=True --run_vid=True
 ```
 
 ## Documentation
@@ -162,8 +153,6 @@ This project is licensed under the Apache License 2.0. See the [LICENSE](./LICEN
 
 ## Links
 
-- **Website**: https://genomen-website.vercel.app/
-- **Documentation**: https://genomen-website.vercel.app/docs
-- **Phenotype Browser**: https://genomen-website.vercel.app/browser
+- **Paper**: [tbd]
 - **PyPI**: https://pypi.org/project/genomen/
 - **GitHub**: https://github.com/AI-sandbox/genomen

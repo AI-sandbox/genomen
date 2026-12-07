@@ -28,6 +28,7 @@ def test_all_yaml_configs_instantiate_cleanly(tmp_path, monkeypatch):
     yaml_files = (
         [REPO_ROOT / "config.yml.template"]
         + sorted((REPO_ROOT / "docs" / "configs").glob("*.yml"))
+        + sorted((REPO_ROOT / "tools" / "simulations" / "configs").glob("*.yml"))
         + sorted((REPO_ROOT / "tools" / "multi_phenotype" / "train" / "configs").glob("*.yml"))
     )
     assert len(yaml_files) >= 25
@@ -58,7 +59,8 @@ def test_all_yaml_configs_instantiate_cleanly(tmp_path, monkeypatch):
     # Config templates that ship ExplainConfig & VidConfig instantiate cleanly
     for yml_path in (
         REPO_ROOT / "config.yml.template",
-        REPO_ROOT / "docs" / "configs" / "demo_sim.yml",
+        REPO_ROOT / "docs" / "configs" / "demo.yml",
+        REPO_ROOT / "tools" / "simulations" / "configs" / "demo_sim.yml",
     ):
         utils.set_config_path(str(yml_path))
         exp_cfg = utils.init_class(cls=ExplainConfig)

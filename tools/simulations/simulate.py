@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 def main(
-    cfg_path: str = "docs/configs/demo_sim.yml",
+    cfg_path: str = "tools/simulations/configs/demo_sim.yml",
     task: Literal["cls", "reg"] = "cls",
     prevalence: float = 0.1,
     n_samples: int = 10_000,
