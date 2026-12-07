@@ -35,9 +35,6 @@ GenomenModelConfig:
     n_estimators: 4
     sample_folds: 2
     clump_r2: 0.5
-    compute_interactions: true
-    keep_member_interactions: true
-    decompose_per_individual: true
     preprocessing_config:
       z_score_thresh: 0.0
       standard_labels: false
@@ -70,4 +67,15 @@ TrainConfig:
   log_with_wandb: false
   save_annotation: false
   save_model: false
-  compute_shap: false
+---
+ExplainConfig:
+  main_shap: true
+  interactions: true
+  decompose: true
+  keep_member_interactions: true
+  n_samples: null
+---
+VidConfig:
+  adjustment: "chi2"
+  fdr: 0.05
+  only_significant: false

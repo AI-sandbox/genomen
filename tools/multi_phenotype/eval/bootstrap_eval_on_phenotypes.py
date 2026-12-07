@@ -119,8 +119,6 @@ def main(
     agg_strat_cont: str | None = None,
     include_x: bool | None = False,
     linear_geno_model: bool = False,
-    compute_global_shap: bool | None = False,
-    compute_interactions: bool | None = False,
     n_bootstrap: int = BOOTSTRAP_N,
     n_jobs: int | None = 32,
     backend: Literal["gpu", "cpu"] = "cpu",
@@ -165,13 +163,6 @@ def main(
         configs[2]["TrainConfig"]["backend"] = backend
     if n_jobs is not None:
         configs[2]["TrainConfig"]["n_jobs"] = n_jobs
-    if compute_global_shap is not None:
-        configs[2]["TrainConfig"]["compute_shap"] = compute_global_shap
-        configs[2]["TrainConfig"]["save_annotation"] = bool(compute_global_shap)
-        if compute_interactions is not None:
-            configs[1]["GenomenModelConfig"]["geno_config"][
-                "compute_interactions"
-            ] = compute_interactions
     if maf is not None:
         configs[0]["DataSetConfig"]["maf_threshold"] = maf
     if include_x is not None:

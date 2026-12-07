@@ -108,7 +108,9 @@ def run_genomen(
     phenotype_name: str = "trait",
     *,
     trait_dir: str | Path | None = None,
+    compute_global_shap: bool = False,
     compute_local_shap: bool = False,
+    compute_interactions: bool = False,
     run_vid: bool = False,
     decompose_splits: bool = False,
     n_test_decomp: int = 1000,
@@ -231,7 +233,26 @@ def run_genomen(
                     }
                 )
 
-        if trait_p is not None and model.train_cfg.save_annotation:
+        want_explain = compute_global_shap or compute_interactions or run_vid or decompose_splits
+        if want_explain:
+            ann_out = (
+                (trait_p / "annotation")
+                if trait_p is not None
+                else (
+                    global_run_manager.get_path("annotation")
+                    if model.train_cfg.save_annotation
+                    else None
+                )
+            )
+            model.explain(
+                train_set,
+                main_shap=bool(compute_global_shap or run_vid or decompose_splits),
+                interactions=bool(compute_interactions or run_vid or decompose_splits),
+                decompose=bool(decompose_splits),
+                keep_member_interactions=bool(run_vid or compute_interactions or decompose_splits),
+                out_dir=ann_out,
+            )
+        elif trait_p is not None and model.train_cfg.save_annotation:
             ann_src = Path(global_run_manager.get_path("annotation"))
             ann_dst = trait_p / "annotation"
             ann_dst.mkdir(exist_ok=True)
@@ -246,10 +267,11 @@ def run_genomen(
                 if trait_p is not None
                 else global_run_manager.get_path("selection")
             )
-            sel_res = model.select_interactions(
+            sel_res = model.get_vid_scores(
                 ld_table=ld_dir,
                 out_dir=sel_dir,
                 sumstats=sumstats,
+                return_details=True,
             )
             logger.info(f"vID interaction selection summary: {sel_res['summary']}")
 
@@ -339,9 +361,13 @@ def run_genomen(
                 sample_idxs = test_set.phenotype.sample_idxs[pos_mask]
             else:
                 sample_idxs = _sample_idxs(test_set.phenotype.sample_idxs, n=2000, seed=42)
-            test_local_shap_df = model.geno_model.compute_local_shap(
-                test_set, sample_idxs=sample_idxs
-            )["all"]
+            test_local_shap_df = model.explain(
+                test_set,
+                main_shap=False,
+                interactions=False,
+                local_shap=True,
+                sample_idxs=sample_idxs,
+            )["local_shap"]["all"]
             test_preds_s = pd.Series(geno_preds, index=test_set.phenotype.sample_idxs)
             test_local_shap_df["pred"] = test_preds_s.reindex(test_local_shap_df.index).values
             test_local_shap_df["split"] = "test"
@@ -447,18 +473,9 @@ def main(
     if log_with_wandb is not None:
         configs[2]["TrainConfig"]["log_with_wandb"] = log_with_wandb
     if compute_global_shap is not None:
-        configs[2]["TrainConfig"]["compute_shap"] = compute_global_shap
         configs[2]["TrainConfig"]["save_annotation"] = bool(compute_global_shap)
-    if compute_interactions is not None:
-        configs[1]["GenomenModelConfig"]["geno_config"][
-            "compute_interactions"
-        ] = compute_interactions
     if run_vid or decompose_splits:
-        configs[2]["TrainConfig"]["compute_shap"] = True
         configs[2]["TrainConfig"]["save_annotation"] = True
-        configs[1]["GenomenModelConfig"]["geno_config"]["compute_interactions"] = True
-        configs[1]["GenomenModelConfig"]["geno_config"]["keep_member_interactions"] = True
-        configs[1]["GenomenModelConfig"]["geno_config"]["decompose_per_individual"] = True
     if maf is not None:
         configs[0]["DataSetConfig"]["maf_threshold"] = maf
     if include_x is not None:
@@ -548,7 +565,9 @@ def main(
         phenotype=phenotype,
         phenotype_name=phenotype_name,
         trait_dir=trait_dir,
+        compute_global_shap=bool(compute_global_shap),
         compute_local_shap=compute_local_shap,
+        compute_interactions=bool(compute_interactions),
         run_vid=run_vid,
         decompose_splits=decompose_splits,
         ld_dir=ld_dir,

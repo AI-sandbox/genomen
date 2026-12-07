@@ -39,7 +39,6 @@ GenomenModelConfig:
       balance_classes: false
   geno_config:
     n_estimators: 32
-    compute_interactions: true
     preprocessing_config:
       z_score_thresh: 0.0
       standard_labels: false

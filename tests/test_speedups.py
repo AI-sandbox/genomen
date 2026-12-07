@@ -125,9 +125,6 @@ def test_estimator_sharding_merge_matches_serial_bit_for_bit(tmp_path, monkeypat
             fold_select_controls="fit",
             clump_r2=0.5,
             clump_select="sample",
-            compute_interactions=True,
-            keep_member_interactions=True,
-            n_shap_background=60,
             preprocessing_config=GenoPreprocessingConfig(
                 feature_selection=FeatureSelectionConfig(method="k_best", k=30)
             ),
@@ -151,7 +148,6 @@ def test_estimator_sharding_merge_matches_serial_bit_for_bit(tmp_path, monkeypat
             patience=0,
             seed=42,
             n_jobs=1,
-            compute_shap=True,
             save_model=False,
             save_annotation=False,
             log_with_wandb=False,
@@ -171,6 +167,7 @@ def test_estimator_sharding_merge_matches_serial_bit_for_bit(tmp_path, monkeypat
     tr0, va0, te0 = _make_splits()
     m_full, tcfg0 = _make_model(None)
     m_full.fit(tr0, va0, train_cfg=tcfg0, test_data=te0)
+    m_full.explain(tr0, n_samples=60)
     _, _, pred_full = m_full.predict(te0)
 
     # Two independent shards [0, 2) and [2, 4)
@@ -179,6 +176,7 @@ def test_estimator_sharding_merge_matches_serial_bit_for_bit(tmp_path, monkeypat
         tr_s, va_s, te_s = _make_splits()
         ms, tcfg_s = _make_model(rng_slice)
         ms.fit(tr_s, va_s, train_cfg=tcfg_s, test_data=te_s)
+        ms.explain(tr_s, n_samples=60)
         shards.append(ms)
 
     merged = GenomenModel.merge_shards(shards)
@@ -188,8 +186,8 @@ def test_estimator_sharding_merge_matches_serial_bit_for_bit(tmp_path, monkeypat
     np.testing.assert_allclose(pred_merged, pred_full, atol=1e-10, rtol=1e-10)
     assert len(merged.geno_model.member_variants) == len(m_full.geno_model.member_variants)
     assert len(merged.geno_model.member_interactions) == len(m_full.geno_model.member_interactions)
-    sel_full = m_full.select_interactions()
-    sel_merged = merged.select_interactions()
+    sel_full = m_full.get_vid_scores(return_details=True)
+    sel_merged = merged.get_vid_scores(return_details=True)
     assert sel_merged["summary"]["n_tests_trans"] == sel_full["summary"]["n_tests_trans"]
     assert sel_merged["summary"]["n_tests_cis"] == sel_full["summary"]["n_tests_cis"]
 
@@ -331,9 +329,6 @@ def test_spawn_multi_worker_matches_serial_bit_for_bit(tmp_path, monkeypatch):
             fold_select_controls="fit",
             clump_r2=0.5,
             clump_select="sample",
-            compute_interactions=True,
-            keep_member_interactions=True,
-            n_shap_background=60,
             preprocessing_config=GenoPreprocessingConfig(
                 feature_selection=FeatureSelectionConfig(method="k_best", k=30)
             ),
@@ -358,7 +353,6 @@ def test_spawn_multi_worker_matches_serial_bit_for_bit(tmp_path, monkeypatch):
             patience=0,
             seed=42,
             n_jobs=2,
-            compute_shap=True,
             save_model=False,
             save_annotation=False,
             log_with_wandb=False,
@@ -367,6 +361,7 @@ def test_spawn_multi_worker_matches_serial_bit_for_bit(tmp_path, monkeypatch):
             GenomenModelConfig(classification=False, include_covars=True, geno_config=geno_cfg)
         )
         model.fit(tr, va, train_cfg=tcfg, test_data=te)
+        model.explain(tr, n_samples=60)
         return model, te
 
     m_serial, te_ref = _fit_with_batch_size(1)
@@ -382,8 +377,8 @@ def test_spawn_multi_worker_matches_serial_bit_for_bit(tmp_path, monkeypatch):
         m_serial.geno_model.member_interactions
     )
     assert m_parallel.geno_model.clump_stats.keys() == m_serial.geno_model.clump_stats.keys()
-    sel_s = m_serial.select_interactions()
-    sel_p = m_parallel.select_interactions()
+    sel_s = m_serial.get_vid_scores(return_details=True)
+    sel_p = m_parallel.get_vid_scores(return_details=True)
     assert sel_p["summary"]["n_tests_trans"] == sel_s["summary"]["n_tests_trans"]
     assert sel_p["summary"]["n_tests_cis"] == sel_s["summary"]["n_tests_cis"]
 
@@ -487,9 +482,6 @@ def test_oof_eval_type_weights_and_min_tree_weight_floor(tmp_path, monkeypatch):
             clump_r2=0.5,
             oof_eval=True,
             oof_eval_max=500,
-            compute_interactions=True,
-            decompose_per_individual=True,
-            n_shap_background=60,
             preprocessing_config=GenoPreprocessingConfig(
                 feature_selection=FeatureSelectionConfig(method="k_best", k=30)
             ),
@@ -519,7 +511,6 @@ def test_oof_eval_type_weights_and_min_tree_weight_floor(tmp_path, monkeypatch):
             patience=0,
             seed=42,
             n_jobs=2,
-            compute_shap=True,
             save_model=False,
             save_annotation=False,
             log_with_wandb=False,
@@ -528,6 +519,7 @@ def test_oof_eval_type_weights_and_min_tree_weight_floor(tmp_path, monkeypatch):
             GenomenModelConfig(classification=False, include_covars=True, geno_config=geno_cfg)
         )
         m.fit(tr, None, train_cfg=tcfg, test_data=te)
+        m.explain(tr, decompose=True, n_samples=60)
         return m, te
 
     m1, te_ref = _fit_oof(1)

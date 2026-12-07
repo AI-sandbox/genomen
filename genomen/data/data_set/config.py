@@ -183,9 +183,6 @@ class DataSetConfig(BaseConfig):
     is_train: bool = field(
         default=False, metadata={"help": "If dataset is train set (used for logging)."}
     )
-    compute_shap: bool = field(
-        default=False, metadata={"help": "Whether train needs to compute shap values."}
-    )
     simulate: bool = field(
         default=False,
         metadata={

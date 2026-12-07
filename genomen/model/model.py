@@ -14,13 +14,15 @@ from .. import global_run_manager, utils
 from ..data import DataSet
 from ..data.data_set.data_set import copy_train_stats
 from . import utils as model_utils
-from .configs import GenomenModelConfig, TrainConfig
+from .configs import ExplainConfig, GenomenModelConfig, TrainConfig, VidConfig
 from .covar import CovarEstimator
 from .geno import GenoEstimator
 
+_UNSET = object()
+
 
 class GenomenModel:
-    """Top-level GenomEn model coordinating covariate modeling, genomic ensembling, and vID."""
+    """Top-level GenomEn model coordinating covariate modeling, genomic ensembling, SHAP, and vID."""
 
     def __init__(self, cfg: GenomenModelConfig | None = None) -> None:
         self.cfg = cfg
@@ -29,6 +31,8 @@ class GenomenModel:
         self.geno_model: GenoEstimator | None = None
         self.geno_model_refit: GenoEstimator | None = None
         self.per_type_geno_preds: dict[str, npt.NDArray] | None = None
+        self.vid_result: dict | None = None
+        self.vid_summary: dict | None = None
 
     def _setup_run(self, train_data: DataSet, mode: Literal["geno", "covar+geno"]):
         geno_model_str = f"GENO{self.cfg.geno_config.model_config.model_name}_"
@@ -131,7 +135,6 @@ class GenomenModel:
                 copy_train_stats(train_data, ds)
 
         self._logger.info("Fitting genotype model...")
-        self.train_cfg.compute_shap = self.train_cfg.compute_shap or train_data.cfg.compute_shap
         self.geno_model = GenoEstimator(self.cfg.geno_config)
         self.geno_model.fit(train_data, val_data, train_cfg=self.train_cfg, test_data=test_data)
 
@@ -222,8 +225,6 @@ class GenomenModel:
         refit_cfg = copy.deepcopy(self.cfg.geno_config)
         refit_cfg.sample_folds = 0
         refit_cfg.final_refit = False
-        refit_cfg.compute_interactions = False
-        refit_cfg.keep_member_interactions = False
         self._logger.info("Fitting full-sample final refit ensemble for prediction...")
         self.geno_model_refit = GenoEstimator(refit_cfg)
         self.geno_model_refit.fit(
@@ -252,12 +253,7 @@ class GenomenModel:
             fused = np.clip(fused, self.cfg.eps, 1 - self.cfg.eps)
         return fused
 
-    def predict(
-        self, data: DataSet, *, compute_shap: bool = False
-    ) -> (
-        Tuple[npt.NDArray, npt.NDArray | None, npt.NDArray | None]
-        | Tuple[npt.NDArray, npt.NDArray | None, npt.NDArray | None, dict[str, pd.DataFrame]]
-    ):
+    def predict(self, data: DataSet) -> Tuple[npt.NDArray, npt.NDArray | None, npt.NDArray | None]:
         if "MAF" not in data.genotype.annotation_df.columns and hasattr(
             self, "_train_annotation_df"
         ):
@@ -281,43 +277,167 @@ class GenomenModel:
                 geno_resid_preds,
                 res_transformer=data.phenotype.residual_transformer,
             )
-            if compute_shap:
-                shap_df = self.geno_model.compute_local_shap(data)
-                return geno_preds, covar_preds, fused_preds, shap_df
             return geno_preds, covar_preds, fused_preds
 
         geno_preds, _, per_type_geno_preds = self._inference_geno().predict(data)
         self.per_type_geno_preds = per_type_geno_preds
-        if compute_shap:
-            shap_df = self.geno_model.compute_local_shap(data)
-            return geno_preds, None, None, shap_df
         return geno_preds, None, None
 
-    def compute_local_shap(self, data: DataSet) -> dict[str, pd.DataFrame]:
-        return self.geno_model.compute_local_shap(data)
-
-    def select_interactions(
+    def explain(
         self,
+        data: DataSet,
+        cfg: ExplainConfig | None = None,
+        *,
+        main_shap: bool | None = None,
+        interactions: bool | None = None,
+        decompose: bool | None = None,
+        local_shap: bool | None = None,
+        keep_member_interactions: bool | None = None,
+        member_interactions_top_k: int | None = None,
+        interaction_top_k: int | None = None,
+        n_samples: int | None | object = _UNSET,
+        chunk_size: int | None = None,
+        device: Literal["cpu", "gpu"] | None = None,
+        n_jobs: int | None = None,
+        sample_idxs: npt.NDArray | None = None,
+        pair_sets: dict | None = None,
+        pair_columns: pd.DataFrame | None = None,
+        pair_bins: dict | None = None,
+        out_dir: str | Path | None = None,
+    ) -> dict:
+        """Compute SHAP main effects, pairwise interactions, decomposition, and/or local SHAP.
+
+        Runs on the entire `data` cohort by default (`n_samples=None`), streaming in chunks of
+        `chunk_size` rows. Completely decoupled from `fit()` and `predict()`.
+        """
+        if self.geno_model is None:
+            raise ValueError("Cannot explain an unfitted GenomenModel; call fit() first.")
+
+        ecfg = copy.deepcopy(cfg) if cfg is not None else ExplainConfig()
+        overrides = {
+            "main_shap": main_shap,
+            "interactions": interactions,
+            "decompose": decompose,
+            "local_shap": local_shap,
+            "keep_member_interactions": keep_member_interactions,
+            "member_interactions_top_k": member_interactions_top_k,
+            "interaction_top_k": interaction_top_k,
+            "chunk_size": chunk_size,
+            "device": device,
+            "n_jobs": n_jobs,
+        }
+        for key, val in overrides.items():
+            if val is not None:
+                setattr(ecfg, key, val)
+        if n_samples is not _UNSET:
+            ecfg.n_samples = n_samples
+
+        if "MAF" not in data.genotype.annotation_df.columns and hasattr(
+            self, "_train_annotation_df"
+        ):
+            copy_train_stats(self._train_annotation_df, data)
+
+        if self.cfg.include_covars and self.covar_model is not None:
+            use_offset = self.cfg.geno_config.model_config.use_offset
+            need_resid = self.cfg.geno_config.use_resids and data.phenotype.residuals is None
+            need_offset = use_offset and data.phenotype.covar_pred is None
+            if need_resid or need_offset:
+                data, _ = self.covar_model.predict(
+                    data,
+                    residualize=need_resid,
+                    use_offset=need_offset,
+                    standardize=not use_offset,
+                )
+
+        result = self.geno_model.explain(
+            data,
+            cfg=ecfg,
+            sample_idxs=sample_idxs,
+            pair_sets=pair_sets,
+            pair_columns=pair_columns,
+            pair_bins=pair_bins,
+        )
+
+        if out_dir is not None:
+            out_path = Path(out_dir)
+            self.geno_model.save_annotation_file(out_path)
+            if result["local_shap"] is not None:
+                for key, df in result["local_shap"].items():
+                    df.to_parquet(out_path / f"local_shap_{key}.parquet")
+
+        return result
+
+    def get_vid_scores(
+        self,
+        *,
+        only_significant: bool | None = None,
+        data: DataSet | None = None,
         ld_table=None,
         out_dir: str | Path | None = None,
         sumstats: str | None = None,
-        adjustment: Literal["chi2", "chi2_poly"] = "chi2",
-        fdr: float = 0.05,
-        ld_r2_tag: float = 0.5,
-        min_fold_support: int = 2,
-        cis_r2: float = 0.1,
-        clump_r2: float = 0.1,
-        bh_scope: Literal["track", "all"] = "track",
-    ) -> dict:
-        """Run the unified LD-aware Strube vID interaction discovery pipeline on the fitted ensemble."""
+        cfg: VidConfig | None = None,
+        adjustment: Literal["chi2", "chi2_poly"] | None = None,
+        fdr: float | None = None,
+        ld_r2_tag: float | None = None,
+        min_fold_support: int | None = None,
+        cis_r2: float | None = None,
+        clump_r2: float | None = None,
+        bh_scope: Literal["track", "all"] | None = None,
+        return_details: bool = False,
+    ) -> pd.DataFrame | dict:
+        """Compute LD-aware Strube vID interaction scores on the fitted ensemble.
+
+        Parameters
+        ----------
+        only_significant : bool, default False
+            If False, return all scored variant pairs (`pairs_all`).
+            If True, return only pairs passing Benjamini-Hochberg FDR at `fdr` (`pairs_sig`).
+        data : DataSet, optional
+            If `explain()` has not yet populated per-member interactions, automatically runs
+            `self.explain(data, main_shap=False, interactions=True, decompose=False)` first.
+        return_details : bool, default False
+            If True, return the full vID dictionary (`summary`, `pairs_all`, `pairs_sig`,
+            `pairs_hc`, `pairs_hc_ld`, `pairs_columns`). Also stored on `self.vid_result`.
+        """
         from .geno.vid import select_interactions_from_tables
 
-        gm = self.geno_model
-        if gm is None or gm.member_interactions is None or gm.member_variants is None:
+        if self.geno_model is None:
             raise ValueError(
-                "select_interactions requires a fitted GenoEstimator with "
-                "compute_interactions=True and keep_member_interactions=True."
+                "Cannot compute vID scores on an unfitted GenomenModel; call fit() first."
             )
+
+        vcfg = copy.deepcopy(cfg) if cfg is not None else VidConfig()
+        overrides = {
+            "adjustment": adjustment,
+            "fdr": fdr,
+            "ld_r2_tag": ld_r2_tag,
+            "min_fold_support": min_fold_support,
+            "cis_r2": cis_r2,
+            "clump_r2": clump_r2,
+            "bh_scope": bh_scope,
+            "only_significant": only_significant,
+        }
+        for key, val in overrides.items():
+            if val is not None:
+                setattr(vcfg, key, val)
+
+        gm = self.geno_model
+        if gm.member_interactions is None or gm.member_variants is None:
+            if data is not None:
+                self.explain(
+                    data,
+                    main_shap=False,
+                    interactions=True,
+                    decompose=False,
+                    local_shap=False,
+                    keep_member_interactions=True,
+                )
+            else:
+                raise ValueError(
+                    "get_vid_scores requires per-member interactions; call "
+                    "model.explain(train_data) first or pass data=train_data."
+                )
+
         if ld_table is None:
             ld_dir = getattr(self, "_ld_r2_dir", None)
             if ld_dir is None:
@@ -325,13 +445,14 @@ class GenomenModel:
                     "Provide ld_table (LDTable or path) or fit with DataSetConfig.ld_r2_window_kb set."
                 )
             ld_table = ld_dir
+
         n_folds = max(int(getattr(self.cfg.geno_config, "sample_folds", 0) or 0), 1)
         n_names = (
             len(self.cfg.geno_config.model_config.ensemble_estimator_names)
             if self.cfg.geno_config.is_ensemble
             else 1
         )
-        return select_interactions_from_tables(
+        res = select_interactions_from_tables(
             member_interactions=gm.member_interactions,
             member_variants=gm.member_variants,
             annotation_df=gm.annotation_df,
@@ -339,15 +460,20 @@ class GenomenModel:
             n_folds=n_folds,
             n_names=n_names,
             sumstats=sumstats,
-            adjustment=adjustment,
-            fdr=fdr,
-            ld_r2_tag=ld_r2_tag,
-            min_fold_support=min_fold_support,
-            cis_r2=cis_r2,
-            clump_r2=clump_r2,
-            bh_scope=bh_scope,
+            adjustment=vcfg.adjustment,
+            fdr=vcfg.fdr,
+            ld_r2_tag=vcfg.ld_r2_tag,
+            min_fold_support=vcfg.min_fold_support,
+            cis_r2=vcfg.cis_r2,
+            clump_r2=vcfg.clump_r2,
+            bh_scope=vcfg.bh_scope,
             out_dir=out_dir,
         )
+        self.vid_result = res
+        self.vid_summary = res["summary"]
+        if return_details:
+            return res
+        return res["pairs_sig"] if vcfg.only_significant else res["pairs_all"]
 
     def save(self, path: str) -> None:
         with open(path, "wb") as f:

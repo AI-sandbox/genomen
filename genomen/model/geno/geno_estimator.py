@@ -39,7 +39,7 @@ from ... import utils
 from ...data import DataBatch, DataSet, split
 from ...data.data_set import utils as data_utils
 from ...data.data_set.data_set import copy_train_stats
-from ..configs import GenoConfig, ModelConfig, TrainConfig
+from ..configs import ExplainConfig, GenoConfig, ModelConfig, TrainConfig
 from ..configs.train_config import map_device_to_cuda_visible
 from .geno_aggregator import GenoAggregator
 from .weak_geno_estimator import WeakGenoEstimator, interaction_worker
@@ -405,157 +405,161 @@ class GenoEstimator:
         self._oof_eval_cache: dict | None = None
         self.clump_stats: dict = {}
 
+    def _aggregate_global_shap(self, weak_estimators: List[WeakGenoEstimator]) -> None:
+        has_shaps = all(
+            "shap_values" in estimator.annotation_df.columns for estimator in weak_estimators
+        )
+        if not has_shaps:
+            return
+        drop_cols = [
+            c
+            for c in (
+                "shap_values",
+                "shap_values_abs",
+                "shap_values_linear",
+                "shap_values_linear_abs",
+                "shap_values_nonlinear",
+                "shap_values_nonlinear_abs",
+            )
+            if c in self.annotation_df.columns
+        ]
+        if drop_cols:
+            self.annotation_df = self.annotation_df.drop(columns=drop_cols)
+        has_abs_col = all("shap_values_abs" in est.annotation_df.columns for est in weak_estimators)
+
+        def _abs_shap_source_df(estimators_with_global_idx):
+            if has_abs_col:
+                dfs = [
+                    pd.DataFrame(
+                        {
+                            "variant_idx": est.variant_idxs,
+                            "shap_values_abs": est.annotation_df["shap_values_abs"].values,
+                            "estimator_idx": global_i,
+                        }
+                    )
+                    for global_i, est in estimators_with_global_idx
+                ]
+            else:
+                dfs = [
+                    pd.DataFrame(
+                        {
+                            "variant_idx": est.variant_idxs,
+                            "shap_values_abs": np.abs(est.annotation_df["shap_values"].values),
+                            "estimator_idx": global_i,
+                        }
+                    )
+                    for global_i, est in estimators_with_global_idx
+                ]
+            return pd.concat(dfs, ignore_index=False)
+
+        def _aggregate_abs_shap(estimators_with_global_idx, filter_mask=None):
+            abs_df = _abs_shap_source_df(estimators_with_global_idx)
+            return (
+                abs_df.set_index("variant_idx", drop=True)
+                .groupby(level=0, sort=True)
+                .apply(
+                    lambda grp: self.aggregator.aggregate_group(
+                        group=grp,
+                        columns=["shap_values_abs"],
+                        n_estimators=len(weak_estimators),
+                        aggregate_coeffs=True,
+                        filter_mask=filter_mask,
+                    )
+                )
+                .sort_index()
+            )
+
+        shap_dfs = [
+            pd.DataFrame(
+                {
+                    "variant_idx": estimator.variant_idxs,
+                    "shap_values": estimator.annotation_df["shap_values"].values,
+                    "estimator_idx": i,
+                }
+            )
+            for i, estimator in enumerate(weak_estimators)
+        ]
+        concat_shap_df = pd.concat(shap_dfs, ignore_index=False)
+        agg_shap_df = (
+            concat_shap_df.set_index("variant_idx", drop=True)
+            .groupby(level=0, sort=True)
+            .apply(
+                lambda grp: self.aggregator.aggregate_group(
+                    group=grp,
+                    columns=["shap_values"],
+                    n_estimators=len(weak_estimators),
+                    aggregate_coeffs=True,
+                )
+            )
+            .sort_index()
+        )
+        abs_agg_shap_df = _aggregate_abs_shap(list(enumerate(weak_estimators)))
+        self.annotation_df = self.annotation_df.join(agg_shap_df[["shap_values"]], how="left").join(
+            abs_agg_shap_df[["shap_values_abs"]], how="left"
+        )
+
+        if self.cfg.is_ensemble:
+            linear_estimators = [
+                (i, est) for i, est in enumerate(weak_estimators) if est.cfg.model_type == "linear"
+            ]
+            nonlinear_estimators = [
+                (i, est) for i, est in enumerate(weak_estimators) if est.cfg.model_type != "linear"
+            ]
+            for group_name, group_estimators in [
+                ("linear", linear_estimators),
+                ("nonlinear", nonlinear_estimators),
+            ]:
+                if not group_estimators:
+                    continue
+                group_shap_dfs = [
+                    pd.DataFrame(
+                        {
+                            "variant_idx": estimator.variant_idxs,
+                            "shap_values": estimator.annotation_df["shap_values"].values,
+                            "estimator_idx": global_i,
+                        }
+                    )
+                    for global_i, estimator in group_estimators
+                ]
+                group_concat_shap_df = pd.concat(group_shap_dfs, ignore_index=False)
+                type_mask = np.zeros(len(weak_estimators), dtype=bool)
+                for global_i, _ in group_estimators:
+                    type_mask[global_i] = True
+                group_filter_mask = (
+                    type_mask & self.aggregator.filter_mask
+                    if self.aggregator.filter_mask is not None
+                    else type_mask
+                )
+                group_agg_shap_df = (
+                    group_concat_shap_df.set_index("variant_idx", drop=True)
+                    .groupby(level=0, sort=True)
+                    .apply(
+                        lambda grp: self.aggregator.aggregate_group(
+                            group=grp,
+                            columns=["shap_values"],
+                            n_estimators=len(weak_estimators),
+                            aggregate_coeffs=True,
+                            filter_mask=group_filter_mask,
+                        )
+                    )
+                    .sort_index()
+                )
+                group_abs_agg_shap_df = _aggregate_abs_shap(
+                    group_estimators, filter_mask=group_filter_mask
+                ).rename(columns={"shap_values_abs": f"shap_values_{group_name}_abs"})
+                col_name = f"shap_values_{group_name}"
+                self.annotation_df = self.annotation_df.join(
+                    group_agg_shap_df[["shap_values"]].rename(columns={"shap_values": col_name}),
+                    how="left",
+                ).join(group_abs_agg_shap_df, how="left")
+
     def _init_model(self, weak_estimators: List[WeakGenoEstimator]) -> None:
         concatenated_annotation_df = pd.concat(
             [estimator.annotation_df.copy() for estimator in weak_estimators],
             ignore_index=False,
         )
         self.annotation_df = concatenated_annotation_df.groupby(level=0).first().sort_index()
-
-        has_shaps = all(
-            "shap_values" in estimator.annotation_df.columns for estimator in weak_estimators
-        )
-        if has_shaps:
-            has_abs_col = all(
-                "shap_values_abs" in est.annotation_df.columns for est in weak_estimators
-            )
-
-            def _abs_shap_source_df(estimators_with_global_idx):
-                if has_abs_col:
-                    dfs = [
-                        pd.DataFrame(
-                            {
-                                "variant_idx": est.variant_idxs,
-                                "shap_values_abs": est.annotation_df["shap_values_abs"].values,
-                                "estimator_idx": global_i,
-                            }
-                        )
-                        for global_i, est in estimators_with_global_idx
-                    ]
-                else:
-                    dfs = [
-                        pd.DataFrame(
-                            {
-                                "variant_idx": est.variant_idxs,
-                                "shap_values_abs": np.abs(est.annotation_df["shap_values"].values),
-                                "estimator_idx": global_i,
-                            }
-                        )
-                        for global_i, est in estimators_with_global_idx
-                    ]
-                return pd.concat(dfs, ignore_index=False)
-
-            def _aggregate_abs_shap(estimators_with_global_idx, filter_mask=None):
-                abs_df = _abs_shap_source_df(estimators_with_global_idx)
-                return (
-                    abs_df.set_index("variant_idx", drop=True)
-                    .groupby(level=0, sort=True)
-                    .apply(
-                        lambda grp: self.aggregator.aggregate_group(
-                            group=grp,
-                            columns=["shap_values_abs"],
-                            n_estimators=len(weak_estimators),
-                            aggregate_coeffs=True,
-                            filter_mask=filter_mask,
-                        )
-                    )
-                    .sort_index()
-                )
-
-            shap_dfs = [
-                pd.DataFrame(
-                    {
-                        "variant_idx": estimator.variant_idxs,
-                        "shap_values": estimator.annotation_df["shap_values"].values,
-                        "estimator_idx": i,
-                    }
-                )
-                for i, estimator in enumerate(weak_estimators)
-            ]
-            concat_shap_df = pd.concat(shap_dfs, ignore_index=False)
-            agg_shap_df = (
-                concat_shap_df.set_index("variant_idx", drop=True)
-                .groupby(level=0, sort=True)
-                .apply(
-                    lambda grp: self.aggregator.aggregate_group(
-                        group=grp,
-                        columns=["shap_values"],
-                        n_estimators=len(weak_estimators),
-                        aggregate_coeffs=True,
-                    )
-                )
-                .sort_index()
-            )
-            abs_agg_shap_df = _aggregate_abs_shap(list(enumerate(weak_estimators)))
-
-            cols_to_drop = [
-                c for c in ["shap_values", "shap_values_abs"] if c in self.annotation_df.columns
-            ]
-            self.annotation_df = self.annotation_df.drop(columns=cols_to_drop)
-            self.annotation_df = self.annotation_df.join(
-                agg_shap_df[["shap_values"]], how="left"
-            ).join(abs_agg_shap_df[["shap_values_abs"]], how="left")
-
-            if self.cfg.is_ensemble:
-                linear_estimators = [
-                    (i, est)
-                    for i, est in enumerate(weak_estimators)
-                    if est.cfg.model_type == "linear"
-                ]
-                nonlinear_estimators = [
-                    (i, est)
-                    for i, est in enumerate(weak_estimators)
-                    if est.cfg.model_type != "linear"
-                ]
-                for group_name, group_estimators in [
-                    ("linear", linear_estimators),
-                    ("nonlinear", nonlinear_estimators),
-                ]:
-                    if not group_estimators:
-                        continue
-                    group_shap_dfs = [
-                        pd.DataFrame(
-                            {
-                                "variant_idx": estimator.variant_idxs,
-                                "shap_values": estimator.annotation_df["shap_values"].values,
-                                "estimator_idx": global_i,
-                            }
-                        )
-                        for global_i, estimator in group_estimators
-                    ]
-                    group_concat_shap_df = pd.concat(group_shap_dfs, ignore_index=False)
-                    type_mask = np.zeros(len(weak_estimators), dtype=bool)
-                    for global_i, _ in group_estimators:
-                        type_mask[global_i] = True
-                    group_filter_mask = (
-                        type_mask & self.aggregator.filter_mask
-                        if self.aggregator.filter_mask is not None
-                        else type_mask
-                    )
-                    group_agg_shap_df = (
-                        group_concat_shap_df.set_index("variant_idx", drop=True)
-                        .groupby(level=0, sort=True)
-                        .apply(
-                            lambda grp: self.aggregator.aggregate_group(
-                                group=grp,
-                                columns=["shap_values"],
-                                n_estimators=len(weak_estimators),
-                                aggregate_coeffs=True,
-                                filter_mask=group_filter_mask,
-                            )
-                        )
-                        .sort_index()
-                    )
-                    group_abs_agg_shap_df = _aggregate_abs_shap(
-                        group_estimators, filter_mask=group_filter_mask
-                    ).rename(columns={"shap_values_abs": f"shap_values_{group_name}_abs"})
-                    col_name = f"shap_values_{group_name}"
-                    self.annotation_df = self.annotation_df.join(
-                        group_agg_shap_df[["shap_values"]].rename(
-                            columns={"shap_values": col_name}
-                        ),
-                        how="left",
-                    ).join(group_abs_agg_shap_df, how="left")
+        self._aggregate_global_shap(weak_estimators)
 
         if (self.cfg.model_config.model_type == "linear") and (not self.cfg.is_ensemble):
             model = [self.fold_linear_estimators(weak_estimators)]
@@ -1671,9 +1675,7 @@ class GenoEstimator:
                     train_data.cfg.classification,
                     model_cfgs[0],
                     self.train_cfg,
-                    False,
                     self.cfg.use_resids,
-                    background_batches[0],
                     test_batches[0],
                 )
             ]
@@ -1686,9 +1688,7 @@ class GenoEstimator:
                     train_data.cfg.classification,
                     model_cfgs[i],
                     self.train_cfg,
-                    False,
                     self.cfg.use_resids,
-                    background_batches[0],
                     test_batches[0],
                 )
                 for i in range(self.train_cfg.batch_size)
@@ -1702,9 +1702,7 @@ class GenoEstimator:
                     train_data.cfg.classification,
                     model_cfgs[i],
                     self.train_cfg,
-                    False,
                     self.cfg.use_resids,
-                    background_batches[i],
                     test_batches[i],
                 )
                 for i in range(self.train_cfg.batch_size)
@@ -1717,9 +1715,7 @@ class GenoEstimator:
                 train_data.cfg.classification,
                 model_cfgs[i],
                 self.train_cfg,
-                False,
                 self.cfg.use_resids,
-                background_batches[i],
                 test_batches[i],
             )
             for i in range(self.train_cfg.batch_size)
@@ -1770,9 +1766,7 @@ class GenoEstimator:
         classification: bool,
         model_config: ModelConfig,
         train_cfg: TrainConfig,
-        compute_interactions: bool,
         use_resids: bool,
-        background_batch: DataBatch | None,
         test_batch: DataBatch | None = None,
     ):
         weak_estimator = WeakGenoEstimator(cfg=model_config)
@@ -1781,9 +1775,6 @@ class GenoEstimator:
             train_batch,
             use_resids,
             sample_weight=sample_weight,
-            compute_shap=train_cfg.compute_shap,
-            compute_interactions=compute_interactions,
-            background=background_batch,
             agg_batch=agg_batch,
             val_batch=val_batch,
             orig_classification=classification,
@@ -1822,10 +1813,9 @@ class GenoEstimator:
         train_cfg: TrainConfig | None = None,
         test_data: DataSet | None = None,
     ):
-        train_override_args = {"classification": train_data.cfg.classification}
-        if train_data.cfg.compute_shap:
-            train_override_args["compute_shap"] = True
-        self.train_cfg = train_cfg or utils.init_class(cls=TrainConfig, **train_override_args)
+        self.train_cfg = train_cfg or utils.init_class(
+            cls=TrainConfig, classification=train_data.cfg.classification
+        )
         self.cfg.model_config.n_jobs = (
             self.train_cfg.n_jobs
             if self.cfg.is_ensemble
@@ -1854,13 +1844,10 @@ class GenoEstimator:
 
         n_folds = int(getattr(self.cfg, "sample_folds", 0) or 0)
         select_mode = getattr(self.cfg, "fold_select_controls", "fit")
-        needs_marginal = (
-            select_mode == "all"
-            and (
-                (n_folds > 1 and getattr(self.cfg, "fold_shared_features", True))
-                or bool(getattr(self.cfg, "clump_r2", None))
-            )
-        ) or (self.cfg.compute_interactions and self.train_cfg.compute_shap)
+        needs_marginal = select_mode == "all" and (
+            (n_folds > 1 and getattr(self.cfg, "fold_shared_features", True))
+            or bool(getattr(self.cfg, "clump_r2", None))
+        )
         if needs_marginal:
             self._precompute_marginal_stats(train_data)
 
@@ -1912,13 +1899,7 @@ class GenoEstimator:
             end_batch = math.ceil((est_end * fold_mult) / self.train_cfg.batch_size)
         n_batches = end_batch
 
-        background_sample_idxs = (
-            train_data.get_background_sample_idxs(
-                n_samples=self.cfg.n_shap_background, seed=self.train_cfg.seed
-            )
-            if self.train_cfg.compute_shap
-            else None
-        )
+        background_sample_idxs = None
 
         self._fold_group_cache = None
         self._fold_ids = None
@@ -2256,13 +2237,120 @@ class GenoEstimator:
                     .to_numpy()
                 )
 
-        if self.cfg.compute_interactions and self.train_cfg.compute_shap:
-            try:
-                self._compute_and_aggregate_interactions(train_data, background_sample_idxs)
-            except Exception:
-                self._logger.exception(
-                    "SHAP interaction / decomposition stage failed; continuing without it."
-                )
+    def _compute_global_main_shap(
+        self,
+        data_set: DataSet,
+        explain_sample_idxs: npt.NDArray,
+        *,
+        chunk_size: int = 2048,
+    ) -> None:
+        """Compute chunked global main SHAP values across the explanation cohort for every member."""
+        models = self.model if isinstance(self.model, list) else [self.model]
+        prev_vidx = None
+        prev_batch = None
+        for m in tqdm(models, desc="Computing main SHAP values", leave=False):
+            if prev_vidx is None or not np.array_equal(m.variant_idxs, prev_vidx):
+                prev_vidx = m.variant_idxs
+                prev_batch = data_set[explain_sample_idxs, m.variant_idxs]
+            m.compute_shap_values(
+                prev_batch,
+                use_resids=self.cfg.use_resids,
+                type="global",
+                n_samples_shap=None,
+                chunk_size=chunk_size,
+            )
+        self._aggregate_global_shap(models)
+
+    def explain(
+        self,
+        data_set: DataSet,
+        cfg: ExplainConfig | None = None,
+        *,
+        sample_idxs: npt.NDArray | None = None,
+        pair_sets: dict | None = None,
+        pair_columns: pd.DataFrame | None = None,
+        pair_bins: dict | None = None,
+    ) -> dict:
+        """Run SHAP main effects, pairwise interactions, decomposition, and/or local SHAP on `data_set`.
+
+        Runs on the entire `data_set` cohort by default (`cfg.n_samples is None`).
+        """
+        if self.model is None:
+            raise ValueError("Cannot explain an unfitted GenoEstimator; call fit() first.")
+        ecfg = cfg or ExplainConfig()
+
+        if sample_idxs is not None:
+            explain_sample_idxs = np.unique(np.asarray(sample_idxs)).astype(np.uint32)
+        elif ecfg.n_samples is not None and len(data_set.phenotype.sample_idxs) > ecfg.n_samples:
+            explain_sample_idxs = self._sample_explain_idxs(data_set, int(ecfg.n_samples))
+        else:
+            explain_sample_idxs = np.unique(np.asarray(data_set.phenotype.sample_idxs)).astype(
+                np.uint32
+            )
+
+        n_jobs = None if ecfg.n_jobs == -1 else int(ecfg.n_jobs)
+
+        if ecfg.main_shap:
+            self._compute_global_main_shap(
+                data_set, explain_sample_idxs, chunk_size=ecfg.chunk_size
+            )
+
+        if ecfg.interactions:
+            if "neglogp" not in self.annotation_df.columns:
+                if "neglogp" not in data_set.genotype.annotation_df.columns:
+                    self._precompute_marginal_stats(data_set)
+                for col in ("neglogp", "LD_SCORE"):
+                    if col in data_set.genotype.annotation_df.columns:
+                        self.annotation_df[col] = (
+                            data_set.genotype.annotation_df[col]
+                            .reindex(self.annotation_df.index)
+                            .to_numpy()
+                        )
+            result = self._run_interaction_stage(
+                data_set,
+                explain_sample_idxs,
+                chunk_size=ecfg.chunk_size,
+                n_jobs=n_jobs,
+                per_individual=ecfg.decompose,
+                keep_member_interactions=ecfg.keep_member_interactions,
+                member_interactions_top_k=ecfg.member_interactions_top_k,
+                interaction_top_k=ecfg.interaction_top_k,
+                device=ecfg.device,
+                pair_sets=pair_sets,
+                pair_columns=pair_columns,
+                pair_bins=pair_bins,
+            )
+            if result is not None:
+                self.decomposition_summary = result["summary"]
+                if result["main_effects"] is not None:
+                    self.annotation_df = self.annotation_df.drop(
+                        columns=["shap_main_effect", "shap_main_effect_abs"], errors="ignore"
+                    ).join(result["main_effects"], how="left")
+                self.decomposition = result["decomposition"]
+                if result["interactions"] is not None:
+                    self.interactions = result["interactions"]
+                self.member_interactions = result.get("member_interactions")
+                self.member_variants = result.get("member_variants")
+
+        local_shap = None
+        if ecfg.local_shap:
+            local_shap = self.compute_local_shap(
+                data_set,
+                background_samples=len(explain_sample_idxs),
+                seed=int(getattr(self.train_cfg, "seed", 42)),
+                sample_idxs=explain_sample_idxs,
+                chunk_size=ecfg.chunk_size,
+            )
+
+        return {
+            "annotation_df": self.annotation_df,
+            "interactions": self.interactions,
+            "member_interactions": self.member_interactions,
+            "member_variants": self.member_variants,
+            "decomposition": self.decomposition,
+            "decomposition_summary": self.decomposition_summary,
+            "local_shap": local_shap,
+        }
 
     def _sample_explain_idxs(self, train_data: DataSet, n_samples_shap: int) -> npt.NDArray:
         sample_idxs = train_data.phenotype.sample_idxs
@@ -2349,58 +2437,35 @@ class GenoEstimator:
     def compute_decomposition(
         self,
         data_set: DataSet,
-        sample_idxs: npt.NDArray,
+        sample_idxs: npt.NDArray | None = None,
         *,
-        chunk_size: int = 1,
+        chunk_size: int = 2048,
         n_jobs: int | None = None,
+        device: str = "cpu",
         pair_sets: dict | None = None,
         pair_columns: pd.DataFrame | None = None,
         pair_bins: dict | None = None,
     ) -> dict | None:
-        explain_sample_idxs = np.unique(np.asarray(sample_idxs)).astype(np.uint32)
+        if sample_idxs is None:
+            explain_sample_idxs = np.unique(np.asarray(data_set.phenotype.sample_idxs)).astype(
+                np.uint32
+            )
+        else:
+            explain_sample_idxs = np.unique(np.asarray(sample_idxs)).astype(np.uint32)
         return self._run_interaction_stage(
             data_set,
             explain_sample_idxs,
             chunk_size=chunk_size,
             n_jobs=n_jobs,
             per_individual=True,
+            keep_member_interactions=False,
+            member_interactions_top_k=0,
+            interaction_top_k=0,
+            device=device,
             pair_sets=pair_sets,
             pair_columns=pair_columns,
             pair_bins=pair_bins,
         )
-
-    def _compute_and_aggregate_interactions(
-        self,
-        train_data: DataSet,
-        background_sample_idxs: npt.NDArray | None,
-        n_samples_shap: int = 2_000,
-        chunk_size: int = 1,
-        n_jobs: int | None = None,
-    ) -> None:
-        if background_sample_idxs is not None and len(background_sample_idxs) > 0:
-            explain_sample_idxs = np.unique(np.asarray(background_sample_idxs)).astype(np.uint32)
-        else:
-            explain_sample_idxs = self._sample_explain_idxs(train_data, n_samples_shap)
-
-        result = self._run_interaction_stage(
-            train_data,
-            explain_sample_idxs,
-            chunk_size=chunk_size,
-            n_jobs=n_jobs,
-            per_individual=self.cfg.decompose_per_individual,
-        )
-        if result is None:
-            return
-        self.decomposition_summary = result["summary"]
-        if result["main_effects"] is not None:
-            self.annotation_df = self.annotation_df.drop(
-                columns=["shap_main_effect", "shap_main_effect_abs"], errors="ignore"
-            ).join(result["main_effects"], how="left")
-        self.decomposition = result["decomposition"]
-        if result["interactions"] is not None:
-            self.interactions = result["interactions"]
-        self.member_interactions = result.get("member_interactions")
-        self.member_variants = result.get("member_variants")
 
     def _type_weight_shares(
         self, is_tree: npt.NDArray, kept: npt.NDArray
@@ -2576,6 +2641,10 @@ class GenoEstimator:
         chunk_size: int,
         n_jobs: int | None,
         per_individual: bool,
+        keep_member_interactions: bool = True,
+        member_interactions_top_k: int = 20_000,
+        interaction_top_k: int = 50,
+        device: str = "cpu",
         pair_sets: dict | None = None,
         pair_columns: pd.DataFrame | None = None,
         pair_bins: dict | None = None,
@@ -2646,6 +2715,7 @@ class GenoEstimator:
                     local_sets,
                     local_cols,
                     local_bins,
+                    device,
                 )
 
         interact_dfs, main_dfs, decomp_dfs, summary_rows = [], [], [], []
@@ -2686,7 +2756,7 @@ class GenoEstimator:
                     rows, cols, vals = result["rows"], result["cols"], result["vals"]
                     if len(rows) > 0:
                         vals_abs = result["vals_abs"]
-                        top_k = int(getattr(self.cfg, "interaction_top_k", 0) or 0)
+                        top_k = int(interaction_top_k or 0)
                         top_flag = np.zeros(len(vals_abs), dtype=np.float64)
                         if top_k > 0:
                             top_flag[np.argsort(-vals_abs, kind="stable")[:top_k]] = 1.0
@@ -2791,8 +2861,8 @@ class GenoEstimator:
             vi = interact_df[["variant_i", "variant_j"]].to_numpy()
             interact_df["variant_i"] = vi.min(axis=1)
             interact_df["variant_j"] = vi.max(axis=1)
-            if getattr(self.cfg, "keep_member_interactions", False):
-                top_k = int(getattr(self.cfg, "member_interactions_top_k", 20_000))
+            if keep_member_interactions:
+                top_k = int(member_interactions_top_k)
                 member_cols = [
                     "variant_i",
                     "variant_j",
@@ -2818,7 +2888,7 @@ class GenoEstimator:
                 if filter_mask is None
                 else np.asarray(filter_mask, dtype=bool)
             )
-            if strat in ("mean", "loss-weighted-average"):
+            if strat in ("mean", "loss-weighted-average", "type-weighted"):
                 w_all = (
                     np.ones(n_models, dtype=np.float64)
                     if strat == "mean"
@@ -3168,7 +3238,7 @@ class GenoEstimator:
             else np.asarray(filter_mask, dtype=bool)
         )
         strat = self.aggregator.cfg.agg_strat
-        if strat in ("mean", "loss-weighted-average"):
+        if strat in ("mean", "loss-weighted-average", "type-weighted"):
             w_all = (
                 np.ones(n_estimators, dtype=np.float64)
                 if strat == "mean"
@@ -3222,7 +3292,7 @@ class GenoEstimator:
             sample_idxs = data_set.phenotype.sample_idxs[sample_idxs]
         sample_idxs = np.sort(np.asarray(sample_idxs)).astype(np.uint32)
         if background_samples is None:
-            background_samples = self.cfg.n_shap_background
+            background_samples = len(data_set)
         background_samples = min(background_samples, len(data_set))
 
         background_sample_idxs = data_set.get_background_sample_idxs(

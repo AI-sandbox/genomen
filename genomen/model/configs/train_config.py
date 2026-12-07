@@ -116,9 +116,6 @@ class TrainConfig(BaseConfig):
         default=False,
         metadata={"help": "Whether to save the model to the model_path defiend in .env."},
     )
-    compute_shap: bool = field(
-        default=False, metadata={"help": "Whether to compute shap values during fit"}
-    )
 
     n_cv_folds: int = field(
         default=0,

@@ -7,7 +7,7 @@ import genomen.utils as utils
 from genomen.data import DataSet, split
 from genomen.data.data_set.config import DataSetConfig
 from genomen.model import GenomenModel
-from genomen.model.configs import GenomenModelConfig, TrainConfig
+from genomen.model.configs import ExplainConfig, GenomenModelConfig, TrainConfig, VidConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,6 +55,17 @@ def test_all_yaml_configs_instantiate_cleanly(tmp_path, monkeypatch):
         )
         assert tr_cfg.backend in ("cpu", "gpu")
 
+    # Config templates that ship ExplainConfig & VidConfig instantiate cleanly
+    for yml_path in (
+        REPO_ROOT / "config.yml.template",
+        REPO_ROOT / "docs" / "configs" / "demo_sim.yml",
+    ):
+        utils.set_config_path(str(yml_path))
+        exp_cfg = utils.init_class(cls=ExplainConfig)
+        vid_cfg = utils.init_class(cls=VidConfig)
+        assert exp_cfg.n_samples is None
+        assert vid_cfg.only_significant is False
+
 
 def test_demo_end_to_end_pipeline_with_ld_decomposition_and_vid(tmp_path, monkeypatch):
     """End-to-end test on data/demo: DataSet + LDTable + clumped CV ensemble + SHAP decomposition + vID."""
@@ -91,10 +102,6 @@ def test_demo_end_to_end_pipeline_with_ld_decomposition_and_vid(tmp_path, monkey
                     "n_estimators": 2,
                     "sample_folds": 2,
                     "clump_r2": 0.5,
-                    "compute_interactions": True,
-                    "keep_member_interactions": True,
-                    "decompose_per_individual": True,
-                    "n_shap_background": 60,
                     "preprocessing_config": {
                         "z_score_thresh": 0.0,
                         "standard_labels": False,
@@ -134,7 +141,6 @@ def test_demo_end_to_end_pipeline_with_ld_decomposition_and_vid(tmp_path, monkey
                 "log_with_wandb": False,
                 "save_annotation": False,
                 "save_model": False,
-                "compute_shap": True,
             }
         },
     ]
@@ -149,15 +155,31 @@ def test_demo_end_to_end_pipeline_with_ld_decomposition_and_vid(tmp_path, monkey
     model = GenomenModel()
     model.fit(train_set, val_set)
 
+    # fit() is decoupled from SHAP / interaction computation
     assert "LD_SCORE" in train_set.genotype.annotation_df.columns
-    assert "neglogp" in model.geno_model.annotation_df.columns
-    assert model.geno_model.decomposition is not None
+    assert model.geno_model.interactions is None
+    assert model.geno_model.decomposition is None
+    assert model.geno_model.member_interactions is None
+    assert "shap_values" not in model.geno_model.annotation_df.columns
 
-    geno_preds, covar_preds, fused_preds, local_shap = model.predict(test_set, compute_shap=True)
+    # predict() returns the clean 3-tuple without SHAP
+    geno_preds, covar_preds, fused_preds = model.predict(test_set)
     assert len(geno_preds) == len(test_set)
     assert len(covar_preds) == len(test_set)
     assert len(fused_preds) == len(test_set)
     assert np.all(np.isfinite(fused_preds))
+
+    # explain() runs on the entire cohort by default (n_samples=None)
+    exp = model.explain(train_set, decompose=True)
+    assert "neglogp" in model.geno_model.annotation_df.columns
+    assert "shap_values" in model.geno_model.annotation_df.columns
+    assert exp["decomposition"] is not None
+    assert len(exp["decomposition"]) == len(train_set)
+    assert exp["member_interactions"] is not None
+
+    # Local SHAP lives on explain(), not predict()
+    test_exp = model.explain(test_set, main_shap=False, interactions=False, local_shap=True)
+    local_shap = test_exp["local_shap"]
     assert "all" in local_shap and len(local_shap["all"]) == len(test_set)
 
     # Held-out per-individual decomposition
@@ -167,13 +189,24 @@ def test_demo_end_to_end_pipeline_with_ld_decomposition_and_vid(tmp_path, monkey
     assert dec_test is not None
     assert dec_test["ensemble"]["max_abs_err"] < 1e-5
 
-    # Strube + LD-pooled vID interaction discovery
+    # Strube + LD-pooled vID interaction discovery via get_vid_scores()
     sel_dir = tmp_path / "selection"
-    vid_res = model.select_interactions(out_dir=sel_dir)
+    vid_all = model.get_vid_scores(only_significant=False, out_dir=sel_dir)
     assert (sel_dir / "pairs_all.parquet").exists()
     assert (sel_dir / "selection_summary.json").exists()
-    assert vid_res["summary"]["adjustment"] == "chi2"
-    assert vid_res["summary"]["n_folds"] == 2
+    assert model.vid_summary["adjustment"] == "chi2"
+    assert model.vid_summary["n_folds"] == 2
+    assert len(vid_all) == len(model.vid_result["pairs_all"])
+
+    vid_sig = model.get_vid_scores(only_significant=True)
+    assert len(vid_sig) == int(vid_all["sig"].sum()) if len(vid_all) > 0 else len(vid_sig) == 0
+    if len(vid_sig) > 0:
+        assert bool(vid_sig["sig"].all())
+
+    # Auto-explain convenience when data= is passed to get_vid_scores()
+    model.geno_model.member_interactions = None
+    vid_auto = model.get_vid_scores(data=train_set, only_significant=False)
+    assert len(vid_auto) == len(vid_all)
 
 
 def test_packed_bed_cache_matches_bed_reader_and_lru():

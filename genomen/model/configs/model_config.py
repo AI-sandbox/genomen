@@ -217,25 +217,36 @@ class AggregatorConfig:
 
 
 @dataclass
-class GenoConfig:
-    n_estimators: int = field(
-        default=128, metadata={"help": "Number of estimators in the ensemble"}
+class ExplainConfig(BaseConfig):
+    main_shap: bool = field(
+        default=True,
+        metadata={"help": "Compute global main SHAP values per variant (mean and mean-abs)."},
     )
-    compute_interactions: bool = field(
-        default=False,
-        metadata={"help": "Whether to compute pairwise SHAP interactions during global SHAP."},
-    )
-    decompose_per_individual: bool = field(
-        default=False,
+    interactions: bool = field(
+        default=True,
         metadata={
-            "help": "With compute_interactions: save per-individual additive/non-additive SHAP decomposition."
+            "help": "Compute pairwise SHAP interaction values across tree members (fast pair-CSR ObliviousShap)."
         },
     )
-    n_shap_background: int = field(
-        default=1000,
+    decompose: bool = field(
+        default=False,
         metadata={
-            "help": "Number of stratified training individuals used as the SHAP background / explanation set."
+            "help": "With interactions=True: compute per-individual additive / non-additive SHAP decomposition."
         },
+    )
+    local_shap: bool = field(
+        default=False,
+        metadata={"help": "Compute per-individual local main SHAP values on the provided dataset."},
+    )
+    keep_member_interactions: bool = field(
+        default=True,
+        metadata={
+            "help": "Keep per-member interaction pair tables and variant subsets (needed for get_vid_scores)."
+        },
+    )
+    member_interactions_top_k: int = field(
+        default=20_000,
+        metadata={"help": "Maximum pairs kept per tree member when keep_member_interactions=True."},
     )
     interaction_top_k: int = field(
         default=50,
@@ -243,15 +254,70 @@ class GenoConfig:
             "help": "Per tree estimator, flag the top-k pairs by |2*Phi_ij| for selection frequency."
         },
     )
-    keep_member_interactions: bool = field(
-        default=False,
+    n_samples: Optional[int] = field(
+        default=None,
         metadata={
-            "help": "Keep per-member interaction pair tables and variant subsets (needed for vID Strube calling)."
+            "help": "Number of individuals to explain. None (default) runs on the entire cohort."
         },
     )
-    member_interactions_top_k: int = field(
-        default=20_000,
-        metadata={"help": "Maximum pairs kept per tree member when keep_member_interactions=True."},
+    chunk_size: int = field(
+        default=2048,
+        metadata={"help": "Row chunk size for streaming SHAP / interaction computation."},
+    )
+    device: Literal["cpu", "gpu"] = field(
+        default="cpu",
+        metadata={"help": "Device for ObliviousShap ('cpu' or 'gpu' with CuPy)."},
+    )
+    n_jobs: int = field(
+        default=-1,
+        metadata={"help": "Parallel workers across ensemble members (-1 = all CPUs)."},
+    )
+
+
+@dataclass
+class VidConfig(BaseConfig):
+    adjustment: Literal["chi2", "chi2_poly"] = field(
+        default="chi2",
+        metadata={"help": "Main-effect score adjustment model ('chi2' or 'chi2_poly')."},
+    )
+    fdr: float = field(
+        default=0.05,
+        metadata={"help": "Benjamini-Hochberg FDR threshold."},
+    )
+    ld_r2_tag: float = field(
+        default=0.5,
+        metadata={
+            "help": "LD r^2 threshold for greedy cross-fold / cross-estimator proxy matching."
+        },
+    )
+    min_fold_support: int = field(
+        default=2,
+        metadata={"help": "Minimum fold support required within an estimator."},
+    )
+    cis_r2: float = field(
+        default=0.1,
+        metadata={"help": "LD r^2 threshold for routing same-chromosome pairs to the cis track."},
+    )
+    clump_r2: float = field(
+        default=0.1,
+        metadata={"help": "Post-BH LD clumping threshold."},
+    )
+    bh_scope: Literal["track", "all"] = field(
+        default="track",
+        metadata={"help": "Apply BH per track ('track') or jointly ('all')."},
+    )
+    only_significant: bool = field(
+        default=False,
+        metadata={
+            "help": "If True, return only pairs passing BH at fdr; if False, return all scored pairs."
+        },
+    )
+
+
+@dataclass
+class GenoConfig:
+    n_estimators: int = field(
+        default=128, metadata={"help": "Number of estimators in the ensemble"}
     )
     sample_folds: int = field(
         default=0,

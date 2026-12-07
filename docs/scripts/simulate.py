@@ -41,8 +41,10 @@ def main(
     require_non_add_block: bool = False,
     sim_seed: int | None = None,
     out_path: str = "artifacts/simulations",
-    compute_shap: bool = False,
-    select_interactions: bool = False,
+    explain: bool = False,
+    local_shap: bool = False,
+    run_vid: bool = False,
+    only_significant: bool = False,
 ):
     utils.set_config_path(cfg_path)
 
@@ -83,15 +85,12 @@ def main(
         classification=train_set.cfg.classification,
         scorer="rocauc" if task == "cls" else "r2",
         seed=seed,
-        compute_shap=compute_shap or select_interactions,
     )
     model = GenomenModel()
     model.fit(train_set, val_set, train_cfg=train_cfg)
 
     logger.info("Done with training. Predicting on test set...")
-    pred_result = model.predict(test_set, compute_shap=compute_shap)
-    geno_preds, covar_preds, preds = pred_result[:3]
-    shap_df = pred_result[3] if compute_shap else None
+    geno_preds, covar_preds, preds = model.predict(test_set)
 
     geno_score = utils.score(
         test_set.get_labels(),
@@ -147,16 +146,34 @@ def main(
     np.savez(pred_path, **results)
     logger.info(f"Saved test labels and predictions to: {pred_path}")
 
-    if compute_shap and shap_df is not None:
-        shap_table = shap_df["all"] if isinstance(shap_df, dict) else shap_df
+    if explain or run_vid:
+        model.explain(
+            train_set,
+            main_shap=explain,
+            interactions=True,
+            decompose=explain,
+            out_dir=out_path / "annotation",
+        )
+
+    if local_shap:
+        shap_res = model.explain(
+            test_set,
+            main_shap=False,
+            interactions=False,
+            local_shap=True,
+        )["local_shap"]
+        shap_table = shap_res["all"] if isinstance(shap_res, dict) else shap_res
         shap_path = out_path / "test_shap.parquet"
         shap_table.to_parquet(shap_path)
         logger.info(f"Saved SHAP matrix to: {shap_path}")
 
-    if select_interactions:
-        model.geno_model.save_annotation_file(out_path / "annotation")
-        sel = model.select_interactions(out_dir=out_path / "selection")
-        scores["selection_summary"] = sel["summary"]
+    if run_vid:
+        vid_scores = model.get_vid_scores(
+            only_significant=only_significant,
+            out_dir=out_path / "selection",
+        )
+        scores["selection_summary"] = model.vid_summary
+        logger.info(f"vID returned {len(vid_scores)} pairs (only_significant={only_significant}).")
 
     meta_path = out_path / "sim_meta.pkl"
     with meta_path.open("wb") as f:

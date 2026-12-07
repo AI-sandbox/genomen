@@ -87,18 +87,20 @@ python docs/scripts/train.py --cfg_path=docs/configs/demo.yml
 
 To use your own data, follow the [getting started guide](docs/notebooks/getting_started.md) and point `.env` / `config.yml` at your own PLINK files instead.
 
-### Variant Interaction Discovery (`vID`) and SHAP Decomposition
+### Variant Interaction Discovery (`vID`) and SHAP Explanation
 
-To discover high-confidence variant interactions using per-fold LD-clumped variant selection (`fold_select_controls="fit"`, `clump_r2=0.5`), `chi2` marginal null adjustment, and unified LD-aware Strube fold/cross-estimator pooling (`min_fold_support=2`, `fdr=0.05`, `cis_r2=0.1`), set `ld_r2_window_kb` on `DataSetConfig` and `compute_interactions: true`, `keep_member_interactions: true` (plus `sample_folds` and `clump_r2`) on `GenoConfig`, then call:
-
-```python
-selection = model.select_interactions(out_dir="artifacts/selection")
-```
-
-To decompose held-out predictions into exact per-individual additive (`base + main effects`) and non-additive (`off-diagonal interaction`) components:
+SHAP computation and interaction discovery are decoupled from `fit()` and `predict()`, and run on the entire cohort by default (streamed in chunks). To compute global main SHAP effects, pairwise SHAP interactions, per-individual decomposition, and LD-aware Strube vID scores (`chi2` marginal null adjustment, `min_fold_support=2`, `fdr=0.05`, `cis_r2=0.1`), set `ld_r2_window_kb` on `DataSetConfig` (plus `sample_folds` and `clump_r2` on `GenoConfig`), then call:
 
 ```python
-decomp = model.geno_model.compute_decomposition(test_set, test_set.phenotype.sample_idxs)
+# Global main SHAP, pairwise interactions, and optional per-individual decomposition (entire cohort by default)
+explanation = model.explain(train_set, decompose=True)
+
+# Variant Interaction Discovery (vID): all scored pairs or only BH-significant pairs
+all_vid_scores = model.get_vid_scores(only_significant=False, out_dir="artifacts/selection")
+sig_vid_scores = model.get_vid_scores(only_significant=True)
+
+# Per-individual local SHAP on a held-out split
+test_shap = model.explain(test_set, main_shap=False, interactions=False, local_shap=True)["local_shap"]
 ```
 
 ### Simulating a trait

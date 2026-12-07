@@ -82,9 +82,6 @@ class WeakGenoEstimator(WeakEstimator):
         train_batch: DataBatch,
         use_resids: bool = False,
         sample_weight: npt.NDArray | None = None,
-        compute_shap: bool = False,
-        compute_interactions: bool = False,
-        background: DataBatch | None = None,
         agg_batch: DataBatch | None = None,
         val_batch: DataBatch | None = None,
         orig_classification: bool | None = None,
@@ -131,20 +128,6 @@ class WeakGenoEstimator(WeakEstimator):
             init_score_val=init_score_val,
         )
 
-        if compute_shap:
-            self.compute_shap_values(
-                train_batch,
-                use_resids=effective_use_resids,
-                type="global",
-                background=background,
-            )
-            if self.cfg.model_name in ("lightgbm", "xgboost", "catboost") and compute_interactions:
-                self.compute_interaction_values(
-                    train_batch,
-                    use_resids=effective_use_resids,
-                    background=background,
-                )
-
     def predict(self, data_batch: DataBatch) -> npt.NDArray:
         if len(self.variant_idxs) != len(data_batch.geno_annotation.index):
             raise ValueError(
@@ -153,6 +136,66 @@ class WeakGenoEstimator(WeakEstimator):
             )
         return super().predict(data_batch.X)
 
+    def _shap_chunk(self, X_chunk: npt.NDArray, X_bg: npt.NDArray, state: dict) -> npt.NDArray:
+        if self.cfg.model_type == "linear":
+            if "coef_arr" in state:
+                return (X_chunk.astype(np.float64, copy=False) - state["mu_bg"]) * state["coef_arr"]
+            return state["explainer"].shap_values(X_chunk)
+        if self.cfg.model_name == "catboost":
+            from catboost import Pool
+
+            shap_raw = self.model.get_feature_importance(
+                Pool(X_chunk), type="ShapValues", thread_count=state["n_threads"]
+            )
+            return np.asarray(shap_raw, dtype=np.float64)[:, :-1]
+        if self.cfg.model_name == "xgboost" and self.cfg.backend == "gpu":
+            import xgboost as xgb
+
+            shap_raw = self.model.get_booster().predict(xgb.DMatrix(X_chunk), pred_contribs=True)
+            return np.asarray(shap_raw, dtype=np.float64)[:, :-1]
+        sv = state["explainer"].shap_values(X_chunk)
+        if self.cfg.classification and isinstance(sv, list):
+            sv = sv[1]
+        return np.asarray(sv, dtype=np.float64)
+
+    def _build_shap_state(self, X_bg: npt.NDArray) -> dict:
+        state: dict = {}
+        if self.cfg.model_type == "linear":
+            if hasattr(self.model, "coef_"):
+                coef = self.model.coef_
+                if hasattr(coef, "_owner"):
+                    coef = coef._owner.get()
+                elif hasattr(coef, "values"):
+                    coef = coef.values
+                state["coef_arr"] = np.asarray(coef, dtype=np.float64).reshape(1, -1)
+                state["mu_bg"] = np.mean(X_bg, axis=0, keepdims=True, dtype=np.float64)
+            else:
+                masker = shap.maskers.Independent(X_bg, max_samples=len(X_bg))
+                state["explainer"] = shap.LinearExplainer(self.model, masker=masker)
+        elif self.cfg.model_name == "catboost":
+            state["n_threads"] = (
+                int(self.cfg.n_jobs) if self.cfg.n_jobs and self.cfg.n_jobs > 0 else -1
+            )
+        elif self.cfg.model_name == "xgboost" and self.cfg.backend == "gpu":
+            pass
+        elif self.cfg.model_name in ("lightgbm", "xgboost"):
+            state["explainer"] = shap.TreeExplainer(
+                self.model,
+                feature_perturbation="tree_path_dependent",
+                model_output="raw",
+            )
+        elif self.cfg.model_name == "random_forest":
+            state["explainer"] = shap.TreeExplainer(
+                self.model,
+                data=X_bg,
+                feature_perturbation="interventional",
+            )
+        else:
+            state["explainer"] = shap.KernelExplainer(
+                lambda X: super(WeakGenoEstimator, self).predict(X), X_bg
+            )
+        return state
+
     def compute_shap_values(
         self,
         batch: DataBatch,
@@ -160,11 +203,12 @@ class WeakGenoEstimator(WeakEstimator):
         use_resids: bool = False,
         background: DataBatch | None = None,
         type: Literal["local", "global"] = "global",
-        n_samples_shap: int = 2_000,
+        n_samples_shap: int | None = None,
+        chunk_size: int = 2048,
     ) -> npt.NDArray | None:
         X_explain, y_explain = batch.X, batch.get_labels(use_resids)
 
-        if X_explain.shape[0] > n_samples_shap and type == "global":
+        if n_samples_shap is not None and X_explain.shape[0] > n_samples_shap and type == "global":
             sample_indices = data_utils.adaptive_sampling(
                 np.arange(X_explain.shape[0]),
                 y_explain,
@@ -176,68 +220,28 @@ class WeakGenoEstimator(WeakEstimator):
             )
             X_explain = X_explain[sample_indices]
 
-        if X_explain.shape[0] == 0:
-            self._logger.warning("SHAP skipped: adaptive_sampling returned 0 samples.")
+        n_rows = X_explain.shape[0]
+        if n_rows == 0:
+            self._logger.warning("SHAP skipped: 0 samples available.")
             return None
 
         X_bg = background.X if background is not None else X_explain
-
-        if self.cfg.model_type == "linear":
-            if hasattr(self.model, "coef_"):
-                coef = self.model.coef_
-                if hasattr(coef, "_owner"):
-                    coef = coef._owner.get()
-                elif hasattr(coef, "values"):
-                    coef = coef.values
-                coef_arr = np.asarray(coef, dtype=np.float64).reshape(1, -1)
-                mu_bg = np.mean(X_bg, axis=0, keepdims=True, dtype=np.float64)
-                shap_values = (X_explain.astype(np.float64, copy=False) - mu_bg) * coef_arr
-            else:
-                masker = shap.maskers.Independent(X_bg, max_samples=len(X_bg))
-                explainer = shap.LinearExplainer(self.model, masker=masker)
-                shap_values = explainer.shap_values(X_explain)
-        elif self.cfg.model_name == "catboost":
-            from catboost import Pool
-
-            n_threads = int(self.cfg.n_jobs) if self.cfg.n_jobs and self.cfg.n_jobs > 0 else -1
-            shap_raw = self.model.get_feature_importance(
-                Pool(X_explain), type="ShapValues", thread_count=n_threads
-            )
-            shap_values = np.asarray(shap_raw)[:, :-1]
-        elif self.cfg.model_name == "xgboost" and self.cfg.backend == "gpu":
-            import xgboost as xgb
-
-            shap_raw = self.model.get_booster().predict(xgb.DMatrix(X_explain), pred_contribs=True)
-            shap_values = np.asarray(shap_raw)[:, :-1]
-        elif self.cfg.model_name in ("lightgbm", "xgboost"):
-            explainer = shap.TreeExplainer(
-                self.model,
-                feature_perturbation="tree_path_dependent",
-                model_output="raw",
-            )
-            shap_values = explainer.shap_values(X_explain)
-            if self.cfg.classification and isinstance(shap_values, list):
-                shap_values = shap_values[1]
-        elif self.cfg.model_name == "random_forest":
-            explainer = shap.TreeExplainer(
-                self.model,
-                data=X_bg,
-                feature_perturbation="interventional",
-            )
-            shap_values = explainer.shap_values(X_explain)
-            if self.cfg.classification and isinstance(shap_values, list):
-                shap_values = shap_values[1]
-        else:
-            explainer = shap.KernelExplainer(
-                lambda X: super(WeakGenoEstimator, self).predict(X), X_bg
-            )
-            shap_values = explainer.shap_values(X_explain)
+        state = self._build_shap_state(X_bg)
 
         if type == "global":
-            self.annotation_df["shap_values"] = np.mean(shap_values, axis=0)
-            self.annotation_df["shap_values_abs"] = np.mean(np.abs(shap_values), axis=0)
+            n_feat = X_explain.shape[1]
+            sum_shap = np.zeros(n_feat, dtype=np.float64)
+            sum_abs = np.zeros(n_feat, dtype=np.float64)
+            step = max(1, int(chunk_size))
+            for a in range(0, n_rows, step):
+                sv = self._shap_chunk(X_explain[a : a + step], X_bg, state)
+                sum_shap += sv.sum(axis=0)
+                sum_abs += np.abs(sv).sum(axis=0)
+            self.annotation_df["shap_values"] = sum_shap / n_rows
+            self.annotation_df["shap_values_abs"] = sum_abs / n_rows
             return None
-        return shap_values
+
+        return self._shap_chunk(X_explain, X_bg, state)
 
     @staticmethod
     def _select_output(values):
@@ -583,10 +587,11 @@ def interaction_worker(
     estimator: WeakGenoEstimator,
     batch: DataBatch,
     sample_idxs: npt.NDArray,
-    chunk_size: int = 1,
+    chunk_size: int = 2048,
     pair_sets: Dict[str, npt.NDArray] | None = None,
     pair_columns: npt.NDArray | None = None,
     pair_bins: Dict[str, Any] | None = None,
+    device: str | None = None,
 ) -> Dict[str, Any]:
     if (
         os.environ.get("GENOMEN_OBLIVIOUS_SHAP", "1") == "1"
@@ -597,15 +602,19 @@ def interaction_worker(
             interaction_worker_oblivious,
         )
 
+        eff_device = (
+            device if device is not None else os.environ.get("GENOMEN_OBLIVIOUS_DEVICE", "cpu")
+        )
         try:
             return interaction_worker_oblivious(
                 estimator,
                 batch,
                 sample_idxs,
+                chunk_size=max(int(chunk_size), 1),
                 pair_sets=pair_sets,
                 pair_columns=pair_columns,
                 pair_bins=pair_bins,
-                device=os.environ.get("GENOMEN_OBLIVIOUS_DEVICE", "cpu"),
+                device=eff_device,
             )
         except NotObliviousError as err:
             logging.getLogger("WeakGenoEstimator").warning(

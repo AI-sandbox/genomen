@@ -52,7 +52,6 @@ GenomenModelConfig:
       balance_classes: true         # whether to balance classes in estimator loss
   geno_config:                      # configuration of genotype model
     n_estimators: 2                 # number of estimators
-    compute_interactions: True      # whether to compute interaction values at training time (ca. 2x training time)
     preprocessing_config:           
       z_score_thresh: 3.0           # z-score threshold to filter outliers
       standard_labels: false        # whether to standardize labels
@@ -88,7 +87,6 @@ TrainConfig:
   log_with_wandb: false             # whether to log with wanbd
   save_annotation: false            # whether to save annotation files (e.g., effect sizes or vairant importance) to file 
   save_model: false                 # whether to save model artifacts
-  compute_shap: false               # whether to compute shap values
 
 The configuration is divided into three main sections that control dataset preparation, model behavior, and training parameters:
 - DataSetConfig defines the dataset used for training, including the phenotype to predict, input file format, populations, covariates, and sampling strategies for both samples and genetic variants (e.g., LD-based or GWAS-based selection).

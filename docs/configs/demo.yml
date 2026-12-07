@@ -29,7 +29,6 @@ GenomenModelConfig:
       balance_classes: false
   geno_config:
     n_estimators: 4
-    compute_interactions: false
     preprocessing_config:
       z_score_thresh: 0.0
       standard_labels: false
@@ -61,4 +60,3 @@ TrainConfig:
   log_with_wandb: false
   save_annotation: false
   save_model: false
-  compute_shap: false
