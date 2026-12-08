@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import logging
 import math
@@ -373,6 +374,8 @@ class GenoEstimator:
         "main_effects",
         "interaction_effects",
         "additive",
+        "dominance",
+        "main_residual",
         "nonadditive",
         "raw_pred",
     ]
@@ -381,6 +384,9 @@ class GenoEstimator:
         "w_linear",
         "w_tree",
         "ensemble_additive",
+        "ensemble_dominance",
+        "ensemble_main_residual",
+        "ensemble_interaction",
         "ensemble_nonadditive",
         "ensemble_raw",
     ]
@@ -2378,6 +2384,7 @@ class GenoEstimator:
                 pair_sets=pair_sets,
                 pair_columns=pair_columns,
                 pair_bins=pair_bins,
+                fit_main_decomp=True,
             )
             if result is not None:
                 self.decomposition_summary = result["summary"]
@@ -2442,8 +2449,25 @@ class GenoEstimator:
             "main_effect_mean": float(main_effect_mean),
             "interaction_effect_mean": float(interaction_effect_mean),
             "additive_mean": float(decomp["additive"].mean()),
+            "dominance_mean": float(decomp["dominance"].mean()) if "dominance" in decomp else 0.0,
+            "main_residual_mean": (
+                float(decomp["main_residual"].mean()) if "main_residual" in decomp else 0.0
+            ),
             "nonadditive_mean": float(decomp["nonadditive"].mean()),
             "raw_pred_mean": float(decomp["raw_pred"].mean()),
+            "dominance_var_share": (
+                float(np.var(decomp["dominance"]) / raw_var)
+                if raw_var > 0 and "dominance" in decomp
+                else np.nan
+            ),
+            "main_residual_var_share": (
+                float(np.var(decomp["main_residual"]) / raw_var)
+                if raw_var > 0 and "main_residual" in decomp
+                else np.nan
+            ),
+            "interaction_var_share": (
+                float(np.var(decomp["interaction_effects"]) / raw_var) if raw_var > 0 else np.nan
+            ),
             "nonadditive_var_share": (
                 float(np.var(decomp["nonadditive"]) / raw_var) if raw_var > 0 else np.nan
             ),
@@ -2505,6 +2529,7 @@ class GenoEstimator:
         pair_columns: pd.DataFrame | None = None,
         pair_bins: dict | None = None,
         aggregate_interactions: bool = False,
+        fit_main_decomp: bool | None = None,
     ) -> dict | None:
         if sample_idxs is None:
             explain_sample_idxs = np.unique(np.asarray(data_set.phenotype.sample_idxs)).astype(
@@ -2526,6 +2551,7 @@ class GenoEstimator:
             pair_columns=pair_columns,
             pair_bins=pair_bins,
             aggregate_interactions=aggregate_interactions,
+            fit_main_decomp=fit_main_decomp,
         )
 
     def _type_weight_shares(
@@ -2659,6 +2685,19 @@ class GenoEstimator:
         decomposition["ensemble_additive"] = (
             lin_term + w_tree * decomposition["additive"].to_numpy()
         )
+        decomposition["ensemble_dominance"] = (
+            w_tree * decomposition["dominance"].to_numpy()
+            if "dominance" in decomposition
+            else 0.0
+        )
+        decomposition["ensemble_main_residual"] = (
+            w_tree * decomposition["main_residual"].to_numpy()
+            if "main_residual" in decomposition
+            else 0.0
+        )
+        decomposition["ensemble_interaction"] = (
+            w_tree * decomposition["interaction_effects"].to_numpy()
+        )
         decomposition["ensemble_nonadditive"] = w_tree * decomposition["nonadditive"].to_numpy()
         decomposition["ensemble_raw"] = (
             decomposition["ensemble_additive"].to_numpy()
@@ -2786,6 +2825,7 @@ class GenoEstimator:
         pair_columns: pd.DataFrame | None = None,
         pair_bins: dict | None = None,
         aggregate_interactions: bool = True,
+        fit_main_decomp: bool | None = None,
     ) -> dict | None:
         tree_model_pairs = [
             (i, m) for i, m in enumerate(self.model) if m.cfg.model_name in self.TREE_MODEL_NAMES
@@ -2817,11 +2857,26 @@ class GenoEstimator:
             else np.zeros((len(explain_sample_idxs), len(pair_columns)), dtype=np.float64)
         )
 
-        def _tasks():
+        compute_pair_stats = bool(aggregate_interactions or keep_member_interactions)
+        if fit_main_decomp is False:
+            missing_params = [
+                gi
+                for gi, m in tree_model_pairs
+                if getattr(m, "main_decomp_params", None) is None
+            ]
+            if missing_params:
+                raise ValueError(
+                    "fit_main_decomp=False requires frozen main_decomp_params on every tree "
+                    "member; run explain() or compute_decomposition(..., fit_main_decomp=True) "
+                    "on the training cohort first."
+                )
+
+        def _iter_task_args():
             prev_vidx = None
             prev_batch = None
             for global_i, model in tree_model_pairs:
                 if prev_vidx is None or not np.array_equal(model.variant_idxs, prev_vidx):
+                    prev_batch = None
                     prev_vidx = model.variant_idxs
                     prev_batch = data_set[explain_sample_idxs, model.variant_idxs]
                 explain_batch = prev_batch
@@ -2845,7 +2900,11 @@ class GenoEstimator:
                         "chr": ann["chr_name"].to_numpy(),
                         "pos": ann["chr_position"].to_numpy(),
                     }
-                yield delayed(interaction_worker)(
+                cached_params = getattr(model, "main_decomp_params", None)
+                do_fit_m = (
+                    (cached_params is None) if fit_main_decomp is None else bool(fit_main_decomp)
+                )
+                yield (
                     model,
                     explain_batch,
                     explain_sample_idxs,
@@ -2854,7 +2913,14 @@ class GenoEstimator:
                     local_cols,
                     local_bins,
                     device,
+                    compute_pair_stats,
+                    do_fit_m,
+                    None if do_fit_m else cached_params,
                 )
+
+        def _tasks():
+            for args in _iter_task_args():
+                yield delayed(interaction_worker)(*args)
 
         n_models = len(self.model)
         kept = (
@@ -2888,19 +2954,28 @@ class GenoEstimator:
         summary_rows = []
         pbar = tqdm(total=len(tree_model_pairs), desc="Computing interaction values")
         try:
-            with parallel_config(backend="loky", inner_max_num_threads=1):
-                results = Parallel(
-                    n_jobs=n_jobs,
-                    return_as="generator",
-                    pre_dispatch="2*n_jobs",
-                    max_nbytes=None,
-                )(_tasks())
-                for (global_i, model), result in zip(tree_model_pairs, results):
+            if n_jobs == 1:
+                result_iter = (interaction_worker(*args) for args in _iter_task_args())
+                ctx = contextlib.nullcontext()
+            else:
+                ctx = parallel_config(backend="loky", inner_max_num_threads=1)
+                result_iter = None
+            with ctx:
+                if result_iter is None:
+                    result_iter = Parallel(
+                        n_jobs=n_jobs,
+                        return_as="generator",
+                        pre_dispatch="n_jobs",
+                        max_nbytes=None,
+                    )(_tasks())
+                for (global_i, model), result in zip(tree_model_pairs, result_iter):
                     model.interactions = None
                     model.expected_value = result["expected_value"]
                     decomp_local = result["decomposition"]
                     model.decomposition = decomp_local
                     model.local_accuracy_max_err = result.get("local_accuracy_max_err")
+                    if result.get("main_decomp_params") is not None:
+                        model.main_decomp_params = result["main_decomp_params"]
                     if (
                         pair_contrib_sum is not None
                         and result.get("pair_contributions") is not None
@@ -2994,9 +3069,19 @@ class GenoEstimator:
                                     )
                                 )
 
+                    main_mean_val = (
+                        float(main_effects.sum())
+                        if compute_pair_stats
+                        else float(decomp_local["main_effects"].mean())
+                    )
+                    inter_mean_val = (
+                        float(vals.sum())
+                        if compute_pair_stats
+                        else float(decomp_local["interaction_effects"].mean())
+                    )
                     summary_rows.append(
                         self._decomposition_summary_row(
-                            global_i, model, main_effects.sum(), vals.sum()
+                            global_i, model, main_mean_val, inter_mean_val
                         )
                     )
                     if per_individual and decomp_local is not None:

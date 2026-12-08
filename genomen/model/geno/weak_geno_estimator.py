@@ -28,6 +28,7 @@ class WeakGenoEstimator(WeakEstimator):
         self.local_accuracy_max_err: float | None = None
         self.pair_contributions: npt.NDArray | None = None
         self.n_pairs_in_sets: Dict[str, int] | None = None
+        self.main_decomp_params: Dict[str, npt.NDArray] | None = None
         super().__init__(cfg, model_init_params)
 
     @property
@@ -351,6 +352,8 @@ class WeakGenoEstimator(WeakEstimator):
         pair_columns: npt.NDArray | None = None,
         pair_bins: Dict[str, Any] | None = None,
         expand: bool = True,
+        fit_main_decomp: bool = True,
+        main_decomp_params: Dict[str, npt.NDArray] | None = None,
     ) -> None:
         assert np.array_equal(
             batch.geno_annotation.index.values, self.annotation_df.index.values
@@ -431,8 +434,25 @@ class WeakGenoEstimator(WeakEstimator):
             elif self.cfg.model_name == "xgboost":
                 self._use_generic_tree_shap_for_xgboost(chunk_explainer)
 
+            from genomen.model.geno.oblivious_shap import (
+                dosage_decode_params,
+                eval_main_decomp,
+                fit_main_decomp_params,
+            )
+
             used, remap, X_use = self._used_feature_view(chunk_explainer, X_explain)
             n_use = len(used)
+            mean_u, std_u, zero_is_miss = dosage_decode_params(
+                X_use, geno_annotation=getattr(batch, "geno_annotation", None), used=used
+            )
+            eff_params = (
+                main_decomp_params
+                if main_decomp_params is not None
+                else getattr(self, "main_decomp_params", None)
+            )
+            do_fit_main = bool(fit_main_decomp or eff_params is None)
+            diag_sum_phi = np.zeros((n_use, 3), dtype=np.float64) if do_fit_main else None
+            diag_cnt = np.zeros((n_use, 3), dtype=np.int64) if do_fit_main else None
             max_chunk = max(1, (2**31 - 1) // max(n_use * n_use, 1))
             if chunk_size > max_chunk:
                 chunk_size = max_chunk
@@ -458,6 +478,7 @@ class WeakGenoEstimator(WeakEstimator):
 
             for start_idx in range(0, n_samples, chunk_size):
                 end_idx = min(start_idx + chunk_size, n_samples)
+                X_chunk = np.asarray(X_use[start_idx:end_idx], dtype=np.float64)
                 phi = self._select_output(
                     chunk_explainer.shap_interaction_values(X_use[start_idx:end_idx])
                 )
@@ -472,6 +493,21 @@ class WeakGenoEstimator(WeakEstimator):
                     carrier_count += joint
                     np.square(phi[k], out=scratch)
                     interact_sq_sum += scratch
+                if do_fit_main and n_use > 0:
+                    phi_diag = np.diagonal(phi, axis1=1, axis2=2)
+                    g_est = X_chunk * std_u[None, :] + mean_u[None, :]
+                    g_int = np.rint(g_est)
+                    valid = (
+                        np.isfinite(X_chunk)
+                        & ~(zero_is_miss[None, :] & (X_chunk == 0.0))
+                        & (g_int >= 0.0)
+                        & (g_int <= 2.0)
+                        & (np.abs(g_est - g_int) <= 0.05)
+                    )
+                    for d_val in range(3):
+                        m_d = valid & (g_int == float(d_val))
+                        diag_cnt[:, d_val] += m_d.sum(axis=0, dtype=np.int64)
+                        diag_sum_phi[:, d_val] += np.where(m_d, phi_diag, 0.0).sum(axis=0)
                 chunk_main = np.trace(phi, axis1=1, axis2=2)
                 main_effects[start_idx:end_idx] = chunk_main
                 interaction_effects[start_idx:end_idx] = phi.sum(axis=(1, 2)) - chunk_main
@@ -524,15 +560,33 @@ class WeakGenoEstimator(WeakEstimator):
             )
         self.expected_value = expected_value
 
-        additive = expected_value + main_effects
-        raw_pred = additive + interaction_effects
+        if do_fit_main:
+            params = fit_main_decomp_params(
+                diag_sum_phi,
+                diag_cnt,
+                np.arange(n_use, dtype=np.int64),
+                n_use,
+                used,
+                fallback_mu=mean_u,
+            )
+            self.main_decomp_params = params
+        else:
+            params = eff_params
+
+        additive, dominance, main_residual = eval_main_decomp(
+            X_use, mean_u, std_u, zero_is_miss, params, used, expected_value, main_effects
+        )
+        nonadditive = dominance + main_residual + interaction_effects
+        raw_pred = expected_value + main_effects + interaction_effects
         self.decomposition = pd.DataFrame(
             {
                 "base_value": expected_value,
                 "main_effects": main_effects,
                 "interaction_effects": interaction_effects,
                 "additive": additive,
-                "nonadditive": interaction_effects,
+                "dominance": dominance,
+                "main_residual": main_residual,
+                "nonadditive": nonadditive,
                 "raw_pred": raw_pred,
             },
             index=pd.Index(sample_idxs, name="sample_idx"),
@@ -592,6 +646,9 @@ def interaction_worker(
     pair_columns: npt.NDArray | None = None,
     pair_bins: Dict[str, Any] | None = None,
     device: str | None = None,
+    compute_pair_stats: bool = True,
+    fit_main_decomp: bool = True,
+    main_decomp_params: Dict[str, npt.NDArray] | None = None,
 ) -> Dict[str, Any]:
     if (
         os.environ.get("GENOMEN_OBLIVIOUS_SHAP", "1") == "1"
@@ -615,6 +672,9 @@ def interaction_worker(
                 pair_columns=pair_columns,
                 pair_bins=pair_bins,
                 device=eff_device,
+                compute_pair_stats=compute_pair_stats,
+                fit_main_decomp=fit_main_decomp,
+                main_decomp_params=main_decomp_params,
             )
         except NotObliviousError as err:
             logging.getLogger("WeakGenoEstimator").warning(
@@ -629,6 +689,8 @@ def interaction_worker(
         pair_columns=pair_columns,
         pair_bins=pair_bins,
         expand=False,
+        fit_main_decomp=fit_main_decomp,
+        main_decomp_params=main_decomp_params,
     )
     extra = {} if pair_columns is None else {"pair_contributions": estimator.pair_contributions}
     estimator.pair_contributions = None
@@ -696,5 +758,6 @@ def interaction_worker(
         "expected_value": estimator.expected_value,
         "decomposition": estimator.decomposition,
         "local_accuracy_max_err": estimator.local_accuracy_max_err,
+        "main_decomp_params": getattr(estimator, "main_decomp_params", None),
         **extra,
     }
